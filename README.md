@@ -1,131 +1,569 @@
 # simharness
 
-A zero-dependency Python library and CLI that runs data-pipeline logic on a deterministic
-simulated runtime. It injects faults, checks data invariants, shrinks failures to a minimal
-fault sequence, and replays any run exactly from its seed.
+**Deterministic simulation harness for data pipelines.** Reproduce a pipeline failure from
+a seed, shrink it to the faults that matter, and prove the replay is exact — without Kafka,
+Postgres, or a real cluster.
 
-A run is fully determined by `(seed, fault_plan, input_data)`. The same triple always
-produces the same trace hash.
+simharness runs pipeline logic on a simulated runtime: a virtual clock, a simulated
+network and disk, and nodes that can crash and restart. Faults are injected from a saved
+plan, and data invariants are checked over the final state. A failing run yields a seed and
+a fault plan; the shrinker reduces that plan; replay reruns `(seed, plan, input)` and
+compares trace hashes, so divergence can never pass silently.
 
-## Status
+Python 3.11+. Runtime dependencies: none.
 
-Completed through **M10 (packaging)**: the deterministic loop, guards and linter, simulated
-network/disk/nodes, trace replay and golden hashes, the seven built-in invariants, the
-`consumer_sink` reference pipeline with its four variants, the ten-fault catalog and plan
-generator, the ddmin shrinker, the
-`run`/`replay`/`shrink`/`report`/`lint`/`import` commands, the self-contained HTML report,
-JSONL incident import, and the installable console script.
+## Contents
+
+- [Why simharness](#why-simharness)
+- [Core concepts](#core-concepts)
+- [How a run works](#how-a-run-works)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [CLI reference](#cli-reference)
+- [Exit codes](#exit-codes)
+- [Run directory](#run-directory)
+- [Incident files](#incident-files)
+- [HTML report](#html-report)
+- [Reference pipeline](#reference-pipeline-consumer_sink)
+- [Built-in invariants](#built-in-invariants)
+- [Fault catalog](#fault-catalog)
+- [Library usage](#library-usage)
+- [Project layout](#project-layout)
+- [Determinism rules](#determinism-rules)
+- [Troubleshooting](#troubleshooting)
+- [Development](#development)
+- [Scope and limitations](#scope-and-limitations)
+- [Status](#status)
+
+## Why simharness
+
+Pipeline bugs rarely fail every time. A lost row, a duplicate, or a reorder usually needs a
+crash at the wrong moment, a retry, or a partition. Those conditions are hard to create on
+demand and almost impossible to repeat.
+
+simharness makes them repeatable:
+
+- **Deterministic by construction.** Every run is a pure function of
+  `(seed, fault_plan, input_data)`.
+- **Faults are data, not luck.** A fault plan is JSON; the same plan always applies at the
+  same virtual times.
+- **Failures are checkable.** Seven built-in invariants describe correct pipeline output,
+  and every violation carries machine-readable evidence.
+- **Failures are small.** The shrinker returns a 1-minimal plan: removing any single fault
+  makes the failure disappear.
+- **Replay is provable.** A trace hash commits to the whole event history; a mismatch is an
+  error, not a warning.
+
+## Core concepts
+
+| Concept | Meaning |
+| --- | --- |
+| **Scenario** | The pipeline under test. It creates nodes and tasks, and reports invariants and final state. |
+| **Seed** | The only source of randomness. RNG streams are derived as `random.Random(f"{seed}:{stream}")`. |
+| **Fault plan** | A JSON list of `{"at_ns": int, "kind": str, "args": {...}}`, sorted by time. Generated from the seed when not supplied. |
+| **Run triple** | `(seed, fault_plan, input_data)` — everything that can affect a run. |
+| **Trace** | The ordered event log (`sched`, `send`, `deliver`, `disk_write`, `fault`, `node_kill`, ...). |
+| **Trace hash** | A SHA-256 hash chain over the trace. The final digest is the run's identity. |
+| **Invariant** | A named check over the final state, returning zero or more `Violation`s with evidence. |
+| **Shrink** | ddmin plus argument minimization, producing a 1-minimal failing plan. |
+| **Replay** | Rerun the same triple and compare the trace hash (or events) with the expected run. |
+
+## How a run works
+
+1. `run()` derives the RNG streams from the seed and creates a fresh `World`.
+2. The scenario's `setup()` adds nodes and spawns their coroutine tasks.
+3. The fault injector sleeps to each fault's `at_ns`, logs a `fault` event, and applies it
+   (kill, partition, drop, delay, duplicate, disk fault, clock skew).
+4. The loop drives tasks in seeded scheduler order on the virtual clock until no tasks or
+   timers remain (`idle`), the duration passes (`time_limit`), or the event cap is hit
+   (`event_limit`).
+5. The scenario reports its final state; invariants run and return `Violation`s with
+   evidence.
+6. The trace is folded into a hash chain:
+   `h0 = sha256(b"simharness-trace-v1")`, `h_i = sha256(h_{i-1} + canonical_json(event))`.
+   The final digest is the run's `trace_hash`.
+
+A fault plan is just JSON, for example:
+
+```json
+[
+  {"at_ns": 2216163633, "kind": "kill_node", "args": {"node": "consumer"}},
+  {"at_ns": 2239585900, "kind": "restart_node", "args": {"node": "consumer"}}
+]
+```
 
 ## Install
 
-Python 3.11 or newer. Runtime dependencies are the standard library only.
+From a checkout:
 
 ```console
 python -m pip install .
 simharness --version
 ```
 
-For development, install the test and lint tools as well:
+For development (adds pytest, hypothesis, ruff, and mypy):
 
 ```console
 python -m pip install -e ".[dev]"
 ```
 
+Installing the project also ships the `consumer_sink` example package, so the built-in
+scenario works from any directory.
+
 ## Quick start
 
-Find a failing seed, shrink its fault plan, then replay the reduced plan exactly:
+Run one known-failing seed of the reference pipeline:
 
 ```console
-simharness run consumer_sink --bug commit_before_write --seeds 64:65 --out out
-simharness shrink consumer_sink --bug commit_before_write --seed 64 --out plan.min.json
-simharness replay consumer_sink --bug commit_before_write --seed 64 --plan plan.min.json \
-    --expect-hash <trace_hash printed by shrink>
+$ simharness run consumer_sink --bug commit_before_write --seeds 64:65 --out out
+seed 64: 99 violation(s)
+replay: simharness replay consumer_sink --bug commit_before_write --seed 64 --plan out/plans/64.json --expect-hash <trace-hash>
+run: 1 seed(s), 1 failing
 ```
 
-`shrink` prints the trace hash of the minimal plan and a ready-to-run
-`simharness replay ... --expect-hash <hash>` command. A wider sweep such as
-`--seeds 0:200` finds several failures with the default fault plan.
+The exit code is `1` because violations were found — that is the harness doing its job, not
+a crash. The failing seed gets its fault plan saved under `out/plans/64.json`, and the
+command to reproduce it is printed.
 
-Try the correct variant against the same catalogue: it must never violate an invariant.
+Shrink that plan to the faults that actually matter:
 
 ```console
+$ simharness shrink consumer_sink --bug commit_before_write --seed 64 --out plan.min.json
+shrink: 7 -> 1 fault(s); trace_hash=<trace-hash>
+replay: simharness replay consumer_sink --bug commit_before_write --seed 64 --plan plan.min.json --expect-hash <trace-hash>
+```
+
+Replay the minimal plan. The hash must match the one printed by `shrink`:
+
+```console
+$ simharness replay consumer_sink --bug commit_before_write --seed 64 --plan plan.min.json --expect-hash <trace-hash>
+seed 64: trace_hash=<trace-hash> events=1009 violations=38
+```
+
+The exit code is again `1` (the expected failure still reproduces). A hash mismatch would
+exit `3` and raise `DivergenceError`.
+
+Build a report you can open in a browser:
+
+```console
+$ simharness report --in out --out report.html
+report: report.html
+```
+
+Sweep more seeds, or check that the correct variant never fails:
+
+```console
+simharness run consumer_sink --bug commit_before_write --seeds 0:200 --out out-buggy
 simharness run consumer_sink --seeds 0:200 --out out-correct
 ```
 
-## Commands
+> Exact violation counts and hashes depend on the default fault weights in the current
+> version. Replays always print the authoritative values; treat the numbers above as
+> illustrative.
 
-```console
+## CLI reference
+
+```text
 simharness run <scenario> --seeds START:STOP[:STEP] [--bug NAME] [--jobs N] [--out DIR] [--json]
-simharness replay <scenario> --seed N [--bug NAME] [--incident FILE] [--plan plan.json]
-                   [--expect-hash H] [--save-trace trace.jsonl]
-simharness shrink <scenario> --seed N [--bug NAME] [--invariant NAME] [--out plan.min.json]
+simharness replay <scenario> --seed N [--bug NAME] [--incident FILE] [--plan PLAN]
+                   [--expect-hash HASH] [--save-trace FILE]
+simharness shrink <scenario> --seed N [--bug NAME] [--invariant NAME] [--out PLAN]
 simharness report --in DIR --out report.html
-simharness import incident.jsonl [--scenario NAME] [--bug NAME] [--seed N] [--out DIR]
+simharness import <incident.jsonl> [--scenario NAME] [--bug NAME] [--seed N] [--out DIR]
 simharness lint PATH...
 ```
 
-`<scenario>` is a built-in name such as `consumer_sink`, or a `module:Class` reference to a
-`Scenario` implementation.
+`<scenario>` is a built-in name (`consumer_sink`) or a `module:Class` reference to a class
+implementing the `Scenario` protocol.
 
-`run` writes `DIR/results.jsonl` (one `RunResult` per line), `DIR/manifest.json`, and
-`DIR/plans/<seed>.json` for each failing seed. `--jobs N` spreads seeds over `N` worker
-processes and still returns results in seed order.
+### `run`
 
-Exit codes: `0` no violations, `1` violations found, `2` usage error, `3` replay
-divergence, `4` nondeterminism error.
-
-## Incident import
-
-An incident file is JSONL with one object per line:
-`{"partition": int, "offset": int, "key": str, "value": int, "ts_ns": int}`.
+Execute one or more seeds and write the results.
 
 ```console
-simharness import examples/incident.jsonl --scenario consumer_sink --out out
+simharness run consumer_sink --bug commit_before_write --seeds 0:200 --out out
+simharness run consumer_sink --seeds 0:1000:10 --jobs 4 --json
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--seeds` | `START:STOP[:STEP]`. `64:65` runs seed 64 only; the stop bound is exclusive. |
+| `--bug` | Scenario variant, e.g. one of the four `consumer_sink` variants. |
+| `--jobs` | Run seeds in that many worker processes (`spawn`); results stay in seed order. Default `1`. |
+| `--out` | Output directory. Default `out`. |
+| `--json` | Emit one canonical-JSON `RunResult` per line on stdout. Progress and replay hints go to stderr. |
+
+For every failing seed, `run` saves `DIR/plans/<seed>.json` and prints an exact
+`simharness replay ... --expect-hash ...` command.
+
+### `replay`
+
+Rerun one seed and verify it.
+
+```console
+simharness replay consumer_sink --bug commit_before_write --seed 64 \
+    --plan out/plans/64.json --expect-hash <trace-hash>
+simharness replay consumer_sink --seed 64 --save-trace trace.jsonl
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--plan` | Use a saved plan exactly. Without it, the plan is regenerated from the seed. |
+| `--expect-hash` | Expected final trace hash. A mismatch exits `3`. |
+| `--save-trace` | Write the trace as JSONL, one event plus its running hash per line. |
+| `--incident` | Use an incident file as the input data (see below). |
+
+`replay` checks the hash after running; the lower-level `simharness.trace.replay()` can also
+compare event by event and raise `DivergenceError` at the first differing index.
+
+### `shrink`
+
+Reduce a failing plan while the target invariant keeps failing.
+
+```console
+simharness shrink consumer_sink --bug commit_before_write --seed 64 \
+    --invariant no_loss --out plan.min.json
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--invariant` | Target one invariant. Default: any violation counts as failure. |
+| `--out` | Where to write the minimal plan. Default `plan.min.json`. |
+
+The result is 1-minimal: dropping any single fault makes the target disappear. The command
+prints the minimal plan's trace hash and a ready-to-run replay command.
+
+### `report`
+
+Render a run directory as one static HTML file.
+
+```console
 simharness report --in out --out report.html
 ```
 
-Rows are validated field by field, sorted by `(partition, offset)`, and fed to the
-producer with their original relative timing. A malformed line exits with code 2 and names
-the line number. `import` copies the validated rows into the run directory and records
-them in the manifest, so the report's replay commands reproduce the run exactly. Add
-`--bug non_idempotent_write` to see the imported incident fail and replay from the CLI.
+See [HTML report](#html-report) for contents.
 
-## Report
+### `import`
 
-`simharness report --in DIR --out report.html` renders one self-contained HTML file
-(under 1 MB, inline CSS, no external requests, light and dark mode). For each distinct
-failure it shows the seed, trace hash, violated invariant with evidence, the minimal fault
-plan, a window of trace events, and the exact `simharness replay ...` command. The footer
-records the simharness version, Python version, and the command lines used.
+Load a recorded incident and run it as the pipeline input.
 
-## Library use
-
-```python
-from simharness.runner import run
-from simharness.trace import replay
-from simharness.verify import NoLossInvariant, drift
-
-result = run(scenario, seed)
-print(result.trace_hash, [violation.invariant for violation in result.violations])
+```console
+simharness import examples/incident.jsonl --scenario consumer_sink --out out
+simharness import examples/incident.jsonl --bug non_idempotent_write --out out-buggy
 ```
 
-A `Scenario` supplies `name`, `setup(world)`, `invariants(world)`, and `final_state(world)`.
-Users add checks with `verify.that(name, fn)`; `drift(source_rows, replica_rows, key)`
-reports missing, extra, and differing rows by primary key. `replay(...)` compares a rerun
-event by event and raises `DivergenceError` at the first mismatch.
+The default scenario is `consumer_sink` and the default seed is `0`; `--bug` selects a
+variant and `--seed` changes the run's fault plan. The imported rows become the pipeline
+input, and the resulting run directory is identical in shape to a normal `run`.
+
+See [Incident files](#incident-files).
+
+### `lint`
+
+Flag nondeterministic calls that runtime guards cannot intercept, such as a name imported
+before the guards were installed:
+
+```console
+simharness lint my_pipeline.py
+simharness lint src/simharness examples/consumer_sink
+```
+
+Lint parses files with `ast` and reports `time.time`, `random.random`, `os.urandom`,
+`uuid.uuid4`, `socket.socket`, `threading.Thread`, `subprocess.Popen`, write-mode `open`,
+`datetime.now`, and their `from x import y` forms. Exit `1` on findings, `2` on bad paths.
+(The test suite deliberately contains such calls to exercise the guards, so linting
+`tests/` reports findings by design.)
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success, no invariant violations |
+| `1` | Invariant violations found (expected when hunting bugs), or `shrink` found nothing to shrink |
+| `2` | Usage error: bad arguments, unknown scenario, malformed incident or plan |
+| `3` | Replay divergence: trace hash or events differ from the expected run |
+| `4` | Nondeterminism error: forbidden call inside a simulation |
+
+## Run directory
+
+```text
+out/
+├── manifest.json          # scenario, bug, seed range, command, incident path
+├── results.jsonl          # one RunResult per line, seed order
+└── plans/
+    └── 64.json            # saved fault plan for each failing seed
+```
+
+Each `RunResult` contains:
+
+| Field | Meaning |
+| --- | --- |
+| `seed` | Seed used |
+| `plan` | The exact fault plan applied |
+| `trace_hash` | Final trace hash (run identity) |
+| `events` | Number of trace events |
+| `stop_reason` | `idle`, `time_limit`, or `event_limit` (possible livelock) |
+| `violations` | Invariant name, message, and evidence for each failure |
+| `final_state_hash` | Hash of the scenario's canonical final state |
+
+Results are canonical JSON, so two runs can be diffed byte for byte.
+
+## Incident files
+
+An incident is JSONL: one object per line, with the fields below.
+
+```json
+{"partition":0,"offset":0,"key":"k0","ts_ns":0,"value":0}
+{"partition":0,"offset":1,"key":"k1","ts_ns":5000000,"value":1}
+{"partition":1,"offset":0,"key":"k0","ts_ns":50000000,"value":10}
+```
+
+| Field | Type | Rule |
+| --- | --- | --- |
+| `partition` | int | non-negative |
+| `offset` | int | non-negative; unique together with `partition` |
+| `key` | str | any string |
+| `value` | int | any integer |
+| `ts_ns` | int | non-negative virtual nanoseconds |
+
+Rows are validated field by field, sorted by `(partition, offset)`, and fed to the producer
+with their **original relative timing** (the first row is time zero). Unknown fields,
+missing fields, wrong types, duplicate `(partition, offset)` pairs, and blank lines are
+rejected; the error names the line number and exits `2`.
+
+`import` copies the validated rows to `DIR/incident.jsonl` and records that path in
+`manifest.json`, so replay commands and report links keep working from the run directory.
+
+A complete sample lives at [examples/incident.jsonl](examples/incident.jsonl).
+
+## HTML report
+
+```console
+simharness report --in out --out report.html
+```
+
+The report is a single file under 1 MB with inline CSS, no external requests, and light and
+dark color schemes. It contains:
+
+- **Summary** — seeds run, failing seeds, violation count per invariant.
+- **One section per distinct violated invariant** — representative seed, trace hash of the
+  minimal run, violation evidence, the minimal fault plan as a table, a 40-event trace
+  window centered on the first fault, and the exact replay command.
+- **Footer** — simharness version, Python version, and command lines used.
+
+Report generation shrinks a representative of each failure before rendering, and writes the
+minimal plans as `DIR/plans/<seed>.<invariant>.min.json`.
+
+## Reference pipeline: `consumer_sink`
+
+The bundled pipeline exercises the whole harness: four nodes, network messaging, durable
+journals, crash/restart, retries, and invariants. See
+[examples/consumer_sink/README.md](examples/consumer_sink/README.md) for details.
+
+| Node | Role |
+| --- | --- |
+| `producer` | Sends 500 rows across four partitions with deterministic virtual jitter; retries until acknowledged. |
+| `broker` | Durable partitioned log plus committed offsets; fsyncs before acknowledging. |
+| `consumer` | Fetches batches, transforms `value -> value * 2 + 1`, writes the sink, then commits. |
+| `sink` | Ordered row store, durable in a journal, upserting by `(partition, offset)`. |
+
+| Variant | Planted bug | Must violate |
+| --- | --- | --- |
+| `correct` | Upsert, fsync, then commit | Nothing, under every catalog fault |
+| `commit_before_write` | Commit the offset before the sink write | `no_loss` |
+| `non_idempotent_write` | Append rows without a key, commit after | `no_duplicates` |
+| `no_fsync_sink` | Acknowledge the sink without fsync | `no_loss` |
+
+## Built-in invariants
+
+All seven are exported from `simharness.verify`. The reference pipeline enables the first
+six by default; `replica_matches_source` is available for drift checks.
+
+| Invariant | Definition |
+| --- | --- |
+| `no_loss` | Every source row `(partition, offset)` appears in the sink at least once. |
+| `no_duplicates` | No source row appears in the sink more than once. |
+| `per_key_order` | For each key, sink order equals source order. |
+| `checksum_match` | Every sink row's checksum equals the recomputed checksum. |
+| `offset_monotonic` | A committed offset never decreases and never commits past a row that is absent from the sink. |
+| `schema_respected` | Every sink row has exactly the schema's fields and types. |
+| `replica_matches_source` | Drift check by primary key: reports missing, extra, and differing rows. |
+
+Add your own with `verify.that(name, fn)`; `fn(state)` returns a `bool` or a list of
+`Violation`s.
+
+## Fault catalog
+
+Plans are generated from this catalog with weighted sampling, or written by hand. Every
+generated `kill_node` is followed by a `restart_node` at least 1 ms later.
+
+| Kind | Arguments | Effect |
+| --- | --- | --- |
+| `kill_node` | `node` | Cancel tasks, drop volatile state, apply the disk crash policy |
+| `restart_node` | `node` | Fresh node with the same disk |
+| `partition` | `group_a`, `group_b`, `duration_ns` | Block delivery between groups, then heal |
+| `drop_messages` | `src`, `dst`, `count` | Drop the next `count` messages |
+| `delay_messages` | `src`, `dst`, `extra_ns`, `count` | Add latency to the next `count` messages |
+| `duplicate_messages` | `src`, `dst`, `count` | Deliver the next `count` messages twice |
+| `stall_disk` | `node`, `duration_ns` | Disk operations sleep in virtual time |
+| `fail_write` | `node`, `count` | The next `count` writes raise `IOError` |
+| `corrupt_byte` | `node`, `path` | Flip one byte of durable data |
+| `clock_skew` | `node`, `offset_ns` | Add an offset to that node's clock |
+
+## Library usage
+
+Run a scenario and replay it exactly:
+
+```python
+from consumer_sink import ConsumerSinkScenario
+from simharness.runner import run
+from simharness.trace import replay
+
+scenario = ConsumerSinkScenario("commit_before_write")
+result = run(scenario, seed=64)
+print(result.trace_hash, [v.invariant for v in result.violations])
+
+# Raises DivergenceError on any mismatch.
+replay(scenario, 64, result.plan, expect_hash=result.trace_hash)
+```
+
+`run()` raises `RuntimeError` unless `PYTHONHASHSEED=0`; the CLI re-execs itself with the
+variable set, so set it yourself when calling the library directly.
+
+| API | Purpose |
+| --- | --- |
+| `run(scenario, seed, plan=None, *, duration_ns=60_000_000_000, max_events=200_000)` | Execute and verify one run. |
+| `run_many(scenario, seeds, **kw)` | Yield results in ascending seed order. |
+| `replay(scenario, seed, plan, *, expect_hash=None, expect_trace=None)` | Rerun and compare hash or events. |
+| `verify.that(name, fn)` | Wrap a function as an invariant. |
+| `verify.drift(source_rows, replica_rows, key)` | Compare two row sets by primary key. |
+| `simharness.faults.generate_plan(seed, catalog, duration_ns)` | Build a deterministic plan. |
+| `simharness.report.generate_report(input_dir, output)` | Render the HTML report. |
+
+A custom scenario implements four members:
+
+```python
+from simharness.verify import NoLossInvariant
+
+
+class MyScenario:
+    name = "my_pipeline"
+
+    def setup(self, world):
+        world.add_node("worker", self.worker)
+
+    async def worker(self, node):
+        # Simulated I/O only: node.world.loop, node.world.net, node.disk.
+        await node.world.loop.sleep(1_000_000)
+
+    def invariants(self, world):
+        return [NoLossInvariant()]  # or verify.that(...)
+
+    def final_state(self, world):
+        return {"source": [], "sink": [], "commits": []}
+```
+
+Use `module:Class` on the CLI to run it: `simharness run mypkg.scenario:MyScenario`.
+
+The `World` API provides `loop`, `net`, `disk`, `nodes`, `log(kind, **detail)`, `rng(stream)`,
+`add_node(name, start)`, `kill(name)`, and `restart(name)`. Simulation code must use these
+APIs — real time, threads, sockets, files, and the global `random` module are all blocked by
+the runtime guards.
+
+## Project layout
+
+```text
+src/simharness/
+  loop.py      # SimLoop, Task, Future, Event, Queue, virtual clock
+  net.py       # SimNet: latency, partitions, drops, delays, duplicates
+  disk.py      # SimDisk: durable + pending writes, crash policies, faults
+  world.py     # World, Node, kill/restart, app events
+  faults.py    # Fault, catalog, plan generation, injector
+  trace.py     # Event, hash chain, JSONL traces, replay, DivergenceError
+  guards.py    # sim_guards(), NondeterminismError, AST lint
+  verify.py    # Invariant, Violation, seven built-ins, drift
+  shrink.py    # ddmin, argument minimization, 1-minimality
+  runner.py    # Scenario protocol, run(), run_many(), RunResult
+  scenarios.py # built-in name / module:Class resolution
+  incident.py  # JSONL incident validation and canonical writing
+  report.py    # self-contained HTML report
+  cli.py       # argparse entry point
+examples/consumer_sink/   # reference pipeline and variants
+examples/incident.jsonl   # sample incident input
+tests/                    # invariants, determinism, acceptance, shrink, CLI, report
+tests/golden/             # committed seed -> trace hash files
+```
+
+## Determinism rules
+
+The full contract is in [DETERMINISM.md](DETERMINISM.md). In short:
+
+1. Randomness comes only from `random.Random(f"{seed}:{stream}")` streams: `sched`, `net`,
+   `disk`, `faults`, `app`.
+2. Virtual time is an `int` of nanoseconds; no floats in ordering.
+3. No real time, threads, processes, sockets, or file writes inside a simulation.
+4. Never iterate a `set` or rely on `hash()`/`id()` where order matters.
+5. Hashed data is canonical JSON; no floats in traced data.
+6. `PYTHONHASHSEED=0` is required; the CLI sets it by re-execing itself.
+7. Replay divergence always raises `DivergenceError` with the first differing event index.
+8. Every behaviour has a test; a flaky test is treated as a determinism bug.
+
+Runtime guards block forbidden calls, and `simharness lint` catches names bound before the
+guards were installed.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `RuntimeError: PYTHONHASHSEED must be set to 0` | Calling the library directly. Start Python with `PYTHONHASHSEED=0` or use the CLI. |
+| Exit `4`, `nondeterminism: ...` | Simulation code used real time, sockets, threads, or the global RNG. Run `simharness lint` and check the reported call site. |
+| Exit `3`, `replay divergence` | Seed, plan, input, or code changed since the hash was recorded. Replay the printed command and compare plans/inputs. |
+| `unknown scenario` or import error | The scenario spec must be `consumer_sink` or `module:Class` on the Python path. |
+| Incident rejected | The message names the line; check types, missing/extra fields, duplicates, and negative timestamps. |
+| Report over 1 MB | Too many distinct failures. Report a smaller seed range or fewer variants. |
 
 ## Development
 
 ```console
+python -m pip install -e ".[dev]"
 python -m pytest
 python -m ruff check .
 python -m mypy --strict src tests examples
 ```
 
-CI runs the same checks on Ubuntu, macOS, and Windows with Python 3.11 and 3.12, with
+The suite covers the 1000-seed acceptance run for every variant, ten reruns of every
+failure, golden trace hashes for ten seeds, subprocess determinism, shrink 1-minimality,
+runtime guards and lint, the CLI exit codes, the report, and incident import.
+
+CI runs these checks on Ubuntu, macOS, and Windows with Python 3.11 and 3.12, with
 `PYTHONHASHSEED=0`.
 
-## Determinism
+## Scope and limitations
 
-Read [DETERMINISM.md](DETERMINISM.md) before changing simulation code. Every behaviour has a
-test, and a flaky test is treated as a determinism bug.
+simharness is deliberately small:
+
+- It simulates only code written against its `World`/`SimLoop` APIs. It does not intercept
+  syscalls or simulate arbitrary third-party code.
+- There are no real Kafka or Postgres adapters, no cloud service, auth, billing, GUI, or ML.
+- Time is virtual; a run never waits in real time.
+- One run is single-threaded. `--jobs` uses separate OS processes for parallel seeds.
+- The fault catalog is fixed at ten kinds; partitions are between two node groups.
+- Reports are single files capped at 1 MB.
+
+## Status
+
+v0.1.0, complete through milestone **M10**:
+
+| Milestone | Scope |
+| --- | --- |
+| M0 | Repo skeleton, pyproject, CI matrix, determinism contract |
+| M1 | Deterministic loop and virtual clock |
+| M2 | Runtime guards and AST lint |
+| M3 | Simulated network, disk, and node lifecycle |
+| M4 | Trace hashing, replay, golden hashes |
+| M5 | Reference pipeline and verifier |
+| M6 | Fault injection over 1000 seeds |
+| M7 | ddmin shrinker with 1-minimality |
+| M8 | CLI and static HTML report |
+| M9 | Incident import and drift |
+| M10 | Packaging and clean-venv install |
