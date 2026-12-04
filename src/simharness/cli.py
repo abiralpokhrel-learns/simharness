@@ -14,6 +14,7 @@ from pathlib import Path
 from simharness import __version__
 from simharness.faults import Fault, load_plan, save_plan
 from simharness.guards import LintError, NondeterminismError, lint_paths
+from simharness.incident import load_incident, write_incident
 from simharness.report import RunManifest, generate_report, save_manifest
 from simharness.runner import RunResult, _execute, run
 from simharness.scenarios import resolve_scenario
@@ -61,6 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     replay_parser = subparsers.add_parser("replay", help="replay one seed and verify it")
     replay_parser.add_argument("scenario", help="consumer_sink or module:Class")
     replay_parser.add_argument("--bug", help="bug variant for the scenario")
+    replay_parser.add_argument("--incident", help="incident JSONL used as input data")
     replay_parser.add_argument("--seed", type=_seed_int, required=True)
     replay_parser.add_argument("--plan", help="saved fault plan")
     replay_parser.add_argument("--expect-hash", help="expected final trace hash")
@@ -76,6 +78,13 @@ def build_parser() -> argparse.ArgumentParser:
     report_parser = subparsers.add_parser("report", help="build a static HTML report")
     report_parser.add_argument("--in", dest="input_dir", required=True, help="run directory")
     report_parser.add_argument("--out", default="report.html", help="HTML output path")
+
+    import_parser = subparsers.add_parser("import", help="import a JSONL incident and run it")
+    import_parser.add_argument("incident", help="incident JSONL path")
+    import_parser.add_argument("--scenario", default="consumer_sink", help="scenario name")
+    import_parser.add_argument("--bug", help="bug variant for the scenario")
+    import_parser.add_argument("--seed", type=_seed_int, default=0, help="run seed")
+    import_parser.add_argument("--out", default="out", help="output directory")
 
     lint_parser = subparsers.add_parser(
         "lint", help="flag nondeterministic calls that runtime guards cannot intercept"
@@ -135,10 +144,13 @@ def _replay_command(
     seed: int,
     plan_path: Path,
     trace_hash: str,
+    incident: str | None = None,
 ) -> str:
     parts = ["simharness", "replay", scenario_spec]
     if bug is not None:
         parts.extend(["--bug", bug])
+    if incident is not None:
+        parts.extend(["--incident", incident])
     parts.extend(
         [
             "--seed",
@@ -197,7 +209,8 @@ def _cmd_run(args: argparse.Namespace, command: str) -> int:
 
 
 def _cmd_replay(args: argparse.Namespace) -> int:
-    scenario = resolve_scenario(args.scenario, args.bug)
+    incident = None if args.incident is None else load_incident(args.incident)
+    scenario = resolve_scenario(args.scenario, args.bug, incident=incident)
     plan = None if args.plan is None else [fault.to_json() for fault in load_plan(args.plan)]
     world, result = _execute(scenario, args.seed, plan)
     if args.save_trace:
@@ -253,6 +266,48 @@ def _cmd_report(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _cmd_import(args: argparse.Namespace, command: str) -> int:
+    rows = load_incident(args.incident)
+    output = Path(args.out)
+    output.mkdir(parents=True, exist_ok=True)
+    plans_dir = output / "plans"
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    incident_copy = write_incident(output / "incident.jsonl", rows)
+    save_manifest(
+        output,
+        RunManifest(
+            scenario=args.scenario,
+            bug=args.bug,
+            seeds=str(args.seed),
+            command=command,
+            incident=incident_copy.as_posix(),
+        ),
+    )
+    scenario = resolve_scenario(args.scenario, args.bug, incident=rows)
+    result = run(scenario, args.seed)
+    (output / "results.jsonl").write_text(
+        canonical_json(result.to_json()) + "\n", encoding="utf-8"
+    )
+    if result.violations:
+        plan_path = plans_dir / f"{result.seed}.json"
+        save_plan(plan_path, [Fault.from_json(item) for item in result.plan])
+        replay = _replay_command(
+            args.scenario,
+            args.bug,
+            result.seed,
+            plan_path,
+            result.trace_hash,
+            incident=incident_copy.as_posix(),
+        )
+        sys.stdout.write(f"seed {result.seed}: {len(result.violations)} violation(s)\n")
+        sys.stdout.write(f"replay: {replay}\n")
+    sys.stdout.write(
+        f"import: {len(rows)} row(s), seed {args.seed}, "
+        f"{len(result.violations)} violation(s)\n"
+    )
+    return 1 if result.violations else 0
+
+
 def _run_lint(paths: Sequence[str]) -> int:
     try:
         findings = lint_paths(paths)
@@ -299,6 +354,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_shrink(args)
         if args.command == "report":
             return _cmd_report(args, command)
+        if args.command == "import":
+            return _cmd_import(args, command)
         if args.command == "lint":
             return _run_lint(list(args.paths))
     except NondeterminismError as exc:

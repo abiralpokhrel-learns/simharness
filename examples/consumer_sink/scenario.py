@@ -8,6 +8,7 @@ request is retried, so ordinary drops, delays and duplicates are tolerated by th
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Literal, cast
 
 from consumer_sink.model import (
@@ -24,6 +25,7 @@ from consumer_sink.model import (
     transform_row,
 )
 from consumer_sink.store import BrokerStore, SinkStore
+from simharness.incident import IncidentRow
 from simharness.verify import (
     ChecksumMatchInvariant,
     Invariant,
@@ -63,17 +65,28 @@ class ConsumerSinkScenario:
         *,
         rows: int = DEFAULT_ROWS,
         batch_size: int = DEFAULT_BATCH_SIZE,
+        incident: Sequence[IncidentRow] | None = None,
     ) -> None:
         if bug not in VARIANTS:
             raise ValueError(f"unknown bug variant: {bug!r}")
-        if isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0:
-            raise ValueError("rows must be a positive int")
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
             raise ValueError("batch_size must be a positive int")
+        if incident is not None:
+            if not incident:
+                raise ValueError("incident must not be empty")
+            self._incident: tuple[IncidentRow, ...] | None = tuple(
+                sorted(incident, key=lambda row: (row.partition, row.offset))
+            )
+            self.rows = len(self._incident)
+        else:
+            if isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0:
+                raise ValueError("rows must be a positive int")
+            self._incident = None
+            self.rows = rows
         self.bug = cast(Bug, bug)
-        self.rows = rows
         self.batch_size = batch_size
         self._source: list[SourceRow] = []
+        self._timing: tuple[int, ...] | None = None
 
     @property
     def sink_mode(self) -> str:
@@ -92,7 +105,20 @@ class ConsumerSinkScenario:
         return [row.copy() for row in self._source]
 
     def setup(self, world: World) -> None:
-        self._source = make_source_rows(self.rows, PARTITIONS)
+        if self._incident is None:
+            self._source = make_source_rows(self.rows, PARTITIONS)
+            self._timing = None
+        else:
+            self._source = [
+                SourceRow(
+                    key=row.key,
+                    value=row.value,
+                    partition=row.partition,
+                    offset=row.offset,
+                )
+                for row in self._incident
+            ]
+            self._timing = tuple(row.ts_ns for row in self._incident)
         world.add_node("broker", self._broker_start, crash_policy="lose_all")
         world.add_node("sink", self._sink_start, crash_policy="lose_all")
         world.add_node("producer", self._producer_start)
@@ -122,9 +148,15 @@ class ConsumerSinkScenario:
         world = node.world
         rng = world.rng("app")
         base = node.generation * TOKEN_GENERATION_STRIDE
+        timing = self._timing
         for start in range(0, len(self._source), self.batch_size):
             batch = self._source[start : start + self.batch_size]
-            await world.loop.sleep(rng.randrange(0, PRODUCE_JITTER_NS))
+            if timing is None:
+                await world.loop.sleep(rng.randrange(0, PRODUCE_JITTER_NS))
+            else:
+                delay = timing[start] - timing[0] - world.loop.now_ns
+                if delay > 0:
+                    await world.loop.sleep(delay)
             token = base + start // self.batch_size
             payload = encode_message(
                 {"type": "produce", "token": token, "rows": batch, "total": len(self._source)}

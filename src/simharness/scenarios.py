@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import importlib
-from typing import cast
+from collections.abc import Sequence
+from typing import Any, cast
 
+from simharness.incident import IncidentRow
 from simharness.runner import Scenario
 
 BUILTIN_SCENARIOS = frozenset({"consumer_sink"})
 
 
-def resolve_scenario(spec: str, bug: str | None = None) -> Scenario:
+def resolve_scenario(
+    spec: str,
+    bug: str | None = None,
+    *,
+    incident: Sequence[IncidentRow] | None = None,
+) -> Scenario:
     """Build a scenario from a built-in name or ``module:Class`` reference."""
     if not isinstance(spec, str) or not spec:
         raise ValueError("scenario must be a non-empty string")
     if spec in BUILTIN_SCENARIOS:
         from consumer_sink import ConsumerSinkScenario
 
-        return ConsumerSinkScenario(bug or "correct")
+        return ConsumerSinkScenario(bug or "correct", incident=incident)
 
     if ":" not in spec:
         raise ValueError(
@@ -33,10 +40,19 @@ def resolve_scenario(spec: str, bug: str | None = None) -> Scenario:
     scenario_type = getattr(module, class_name, None)
     if not isinstance(scenario_type, type):
         raise ValueError(f"{spec!r} does not name a class")
+    kwargs: dict[str, Any] = {}
+    if bug is not None:
+        kwargs["bug"] = bug
+    if incident is not None:
+        kwargs["incident"] = list(incident)
     try:
-        instance = scenario_type(bug=bug) if bug is not None else scenario_type()
+        instance = scenario_type(**kwargs)
     except TypeError as exc:
-        suffix = " with --bug" if bug is not None else ""
+        suffix = ""
+        if bug is not None:
+            suffix += " with --bug"
+        if incident is not None:
+            suffix += " with incident"
         raise ValueError(f"cannot construct scenario {spec!r}{suffix}: {exc}") from exc
     for attribute in ("name", "setup", "invariants", "final_state"):
         if not hasattr(instance, attribute):

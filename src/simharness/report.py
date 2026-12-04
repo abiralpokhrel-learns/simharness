@@ -14,6 +14,7 @@ from typing import Any
 
 from simharness import __version__
 from simharness.faults import Fault, save_plan
+from simharness.incident import IncidentRow, load_incident
 from simharness.runner import RunResult, _execute
 from simharness.scenarios import resolve_scenario
 from simharness.shrink import ShrinkError, shrink
@@ -32,6 +33,7 @@ class RunManifest:
     bug: str | None
     seeds: str
     command: str
+    incident: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -39,6 +41,7 @@ class RunManifest:
             "bug": self.bug,
             "seeds": self.seeds,
             "command": self.command,
+            "incident": self.incident,
         }
 
     @classmethod
@@ -49,13 +52,22 @@ class RunManifest:
         bug = value.get("bug")
         seeds = value.get("seeds", "")
         command = value.get("command", "")
+        incident = value.get("incident")
         if not isinstance(scenario, str) or not scenario:
             raise ValueError("manifest scenario must be a non-empty str")
         if bug is not None and not isinstance(bug, str):
             raise ValueError("manifest bug must be a str or null")
         if not isinstance(seeds, str) or not isinstance(command, str):
             raise ValueError("manifest seeds and command must be strings")
-        return cls(scenario=scenario, bug=bug, seeds=seeds, command=command)
+        if incident is not None and not isinstance(incident, str):
+            raise ValueError("manifest incident must be a str or null")
+        return cls(
+            scenario=scenario,
+            bug=bug,
+            seeds=seeds,
+            command=command,
+            incident=incident,
+        )
 
 
 def save_manifest(directory: str | Path, manifest: RunManifest) -> Path:
@@ -172,6 +184,8 @@ def _replay_command(
     parts = ["simharness", "replay", scenario]
     if manifest is not None and manifest.bug is not None:
         parts.extend(["--bug", manifest.bug])
+    if manifest is not None and manifest.incident is not None:
+        parts.extend(["--incident", manifest.incident])
     parts.extend(
         [
             "--seed",
@@ -185,6 +199,12 @@ def _replay_command(
     return " ".join(parts)
 
 
+def _incident_rows(manifest: RunManifest | None) -> list[IncidentRow] | None:
+    if manifest is None or manifest.incident is None:
+        return None
+    return load_incident(manifest.incident)
+
+
 def _minimal_failure(
     manifest: RunManifest | None,
     result: RunResult,
@@ -193,7 +213,11 @@ def _minimal_failure(
     if manifest is None:
         return None
     try:
-        scenario = resolve_scenario(manifest.scenario, manifest.bug)
+        scenario = resolve_scenario(
+            manifest.scenario,
+            manifest.bug,
+            incident=_incident_rows(manifest),
+        )
         minimal = shrink(scenario, result.seed, result.plan, invariant)
         world, rerun = _execute(
             scenario,
