@@ -1,0 +1,290 @@
+"""Tape-backed replay: run a recorded pipeline program inside the simulator.
+
+``TapeIO`` implements :class:`~simharness.ports.ConsumerIO` on top of a
+:class:`~simharness.tape.Tape` and a simulated node. ``TapeScenario`` plugs that
+IO into the existing runner: the program is the real (ported) pipeline code,
+faults come from normal fault plans, invariants run over the projected final
+state, and the trace is hashed like any other run.
+
+Faults are applied at the port boundary: drops and partitions delay or retry
+deliveries (at-least-once broker semantics), duplicates deliver a batch twice,
+and kills restart the program while the tape resumes from the last committed
+cursor.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, Protocol
+
+from simharness.loop import Future
+from simharness.ports import Delivery, EndOfStream, PipelineProgram
+from simharness.tape import Tape, TapeDelivery
+from simharness.verify import (
+    ChecksumMatchInvariant,
+    Invariant,
+    NoDuplicatesInvariant,
+    NoLossInvariant,
+    OffsetMonotonicInvariant,
+    PerKeyOrderInvariant,
+    SchemaRespectedInvariant,
+)
+from simharness.world import Node, World
+
+RETRY_NS = 2_000_000
+DUPLICATE_DELAY_NS = 1_000_000
+BROKER_POLL_NS = 1_000_000
+FAULT_WINDOW_MARGIN_NS = 5_000_000
+
+
+def _int_arg(args: Mapping[str, Any], name: str) -> int:
+    value = args.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"fault arg {name!r} must be an int")
+    return value
+
+
+class TapeIO:
+    """An IO port that serves recorded deliveries and a simulated disk."""
+
+    def __init__(
+        self,
+        node: Node,
+        tape: Tape,
+        *,
+        stream: str,
+        broker: str,
+    ) -> None:
+        self.node = node
+        self.tape = tape
+        self.stream = stream
+        self.broker = broker
+        self._loop = node.world.loop
+        self._deliveries: tuple[TapeDelivery, ...] = tape.deliveries
+        self._position = 0
+        self._committed_cursor = -1
+        self._commit_log: list[dict[str, int]] = []
+        self._broker_alive = True
+        self._drop_next = 0
+        self._delay_next = 0
+        self._delay_ns = 0
+        self._duplicate_next = 0
+        self._pending_duplicate: TapeDelivery | None = None
+        self._partition_until_ns = 0
+
+    def now_ns(self) -> int:
+        return self._loop.now_ns
+
+    async def sleep(self, ns: int) -> None:
+        if isinstance(ns, bool) or not isinstance(ns, int):
+            raise TypeError("ns must be an int")
+        if ns < 0:
+            raise ValueError("ns must be non-negative")
+        await self._loop.sleep(ns)
+
+    async def receive(self) -> Delivery:
+        while True:
+            if not self._broker_alive:
+                await self._loop.sleep(BROKER_POLL_NS)
+                continue
+            now = self._loop.now_ns
+            if self._partition_until_ns > now:
+                await self._loop.sleep(self._partition_until_ns - now)
+                continue
+            if self._pending_duplicate is not None:
+                delivery = self._pending_duplicate
+                self._pending_duplicate = None
+                await self._loop.sleep(DUPLICATE_DELAY_NS)
+                self._log("dup", delivery)
+                return self._delivery(delivery)
+            if self._position >= len(self._deliveries):
+                raise EndOfStream
+            record = self._deliveries[self._position]
+            extra = self._delay_ns if self._delay_next > 0 else 0
+            due = record.t_ns + extra
+            if due > self._loop.now_ns:
+                await self._loop.sleep(due - self._loop.now_ns)
+            if self._drop_next > 0:
+                self._drop_next -= 1
+                self._log("drop", record)
+                await self._loop.sleep(RETRY_NS)
+                continue
+            self._position += 1
+            if self._delay_next > 0:
+                self._delay_next -= 1
+            if self._duplicate_next > 0:
+                self._duplicate_next -= 1
+                self._pending_duplicate = record
+            self._log("deliver", record)
+            return self._delivery(record)
+
+    async def commit(self, cursor: int, offsets: Mapping[int, int]) -> None:
+        if isinstance(cursor, bool) or not isinstance(cursor, int):
+            raise TypeError("cursor must be an int")
+        if cursor < self._committed_cursor:
+            raise ValueError("commit cursor must not go backwards")
+        self._committed_cursor = cursor
+        entries = sorted(offsets.items())
+        for partition, offset in entries:
+            if isinstance(partition, bool) or not isinstance(partition, int):
+                raise TypeError("commit partition must be an int")
+            if isinstance(offset, bool) or not isinstance(offset, int):
+                raise TypeError("commit offset must be an int")
+            self._commit_log.append({"partition": partition, "offset": offset})
+        self._loop.log(
+            "app",
+            node=self.node.name,
+            action="commit",
+            cursor=cursor,
+            offsets=[[partition, offset] for partition, offset in entries],
+        )
+
+    def commits(self) -> list[dict[str, int]]:
+        """Committed offsets in commit order."""
+        return [dict(entry) for entry in self._commit_log]
+
+    def restart(self) -> None:
+        """Resume after a node restart: redeliver everything uncommitted."""
+        self._position = self._committed_cursor + 1
+        self._pending_duplicate = None
+        self._loop.log(
+            "app",
+            node=self.node.name,
+            action="tape_restart",
+            cursor=self._committed_cursor,
+            position=self._position,
+        )
+
+    def on_fault(self, kind: str, args: dict[str, Any]) -> None:
+        """Adapt simulator faults to the recorded delivery stream."""
+        if kind == "partition":
+            groups = args.get("group_a", []), args.get("group_b", [])
+            if self._separates(groups[0], groups[1]):
+                duration = _int_arg(args, "duration_ns")
+                self._partition_until_ns = max(
+                    self._partition_until_ns, self._loop.now_ns + duration
+                )
+        elif kind == "drop_messages":
+            if args.get("dst") == self.node.name:
+                self._drop_next += _int_arg(args, "count")
+        elif kind == "delay_messages":
+            if args.get("dst") == self.node.name:
+                self._delay_ns = max(self._delay_ns, _int_arg(args, "extra_ns"))
+                self._delay_next += _int_arg(args, "count")
+        elif kind == "duplicate_messages":
+            if args.get("dst") == self.node.name:
+                self._duplicate_next += _int_arg(args, "count")
+        elif kind == "kill_node" and args.get("node") == self.broker:
+            self._broker_alive = False
+        elif kind == "restart_node" and args.get("node") == self.broker:
+            self._broker_alive = True
+
+    async def read(self, path: str) -> bytes:
+        return await self.node.disk.read(path)
+
+    async def write(self, path: str, data: bytes) -> None:
+        await self.node.disk.write(path, data)
+
+    async def append(self, path: str, data: bytes) -> None:
+        await self.node.disk.append(path, data)
+
+    async def fsync(self, path: str) -> None:
+        await self.node.disk.fsync(path)
+
+    def _delivery(self, record: TapeDelivery) -> Delivery:
+        return Delivery(
+            cursor=record.seq,
+            stream=self.stream,
+            payload=record.payload,
+            received_ns=self._loop.now_ns,
+        )
+
+    def _separates(self, group_a: object, group_b: object) -> bool:
+        if not isinstance(group_a, list) or not isinstance(group_b, list):
+            return False
+        return (self.node.name in group_a and self.broker in group_b) or (
+            self.node.name in group_b and self.broker in group_a
+        )
+
+    def _log(self, kind: str, record: TapeDelivery) -> None:
+        self._loop.log(
+            kind,
+            node=self.node.name,
+            seq=record.seq,
+            at_ns=record.t_ns,
+            stream=self.stream,
+            bytes=len(record.payload),
+        )
+
+
+class TapeProjector(Protocol):
+    """Build invariant state from a tape, its replay IO and the world."""
+
+    def __call__(self, tape: Tape, io: TapeIO, world: World) -> dict[str, Any]: ...
+
+
+class TapeScenario:
+    """Run a ported pipeline program against a recorded tape."""
+
+    name = "taped_consumer"
+
+    def __init__(
+        self,
+        tape: Tape,
+        program: PipelineProgram,
+        projector: TapeProjector,
+        *,
+        crash_policy: str = "lose_all",
+        stream: str | None = None,
+        consumer: str = "consumer",
+        broker: str = "broker",
+    ) -> None:
+        self._tape = tape
+        self._program = program
+        self._projector = projector
+        self._crash_policy = crash_policy
+        self._stream = tape.stream if stream is None else stream
+        self._consumer = consumer
+        self._broker = broker
+        self._io: TapeIO | None = None
+
+    def setup(self, world: World) -> None:
+        world.add_node(self._broker, self._broker_start)
+        node = world.add_node(self._consumer, self._start, crash_policy=self._crash_policy)
+        self._io = TapeIO(
+            node,
+            self._tape,
+            stream=self._stream,
+            broker=self._broker,
+        )
+        world.on_fault(self._io.on_fault)
+
+    def invariants(self, world: World) -> list[Invariant]:
+        del world
+        return [
+            NoLossInvariant(),
+            NoDuplicatesInvariant(),
+            PerKeyOrderInvariant(),
+            ChecksumMatchInvariant(),
+            OffsetMonotonicInvariant(),
+            SchemaRespectedInvariant(),
+        ]
+
+    def fault_window_ns(self) -> int:
+        """Generated plans target the recorded run, not the 60 s default."""
+        return self._tape.duration_ns + FAULT_WINDOW_MARGIN_NS
+
+    def final_state(self, world: World) -> dict[str, Any]:
+        if self._io is None:
+            raise RuntimeError("setup() has not run")
+        return self._projector(self._tape, self._io, world)
+
+    async def _start(self, node: Node) -> None:
+        if self._io is None:
+            raise RuntimeError("setup() has not run")
+        if node.generation > 0:
+            self._io.restart()
+        await self._program.run(self._io)
+
+    async def _broker_start(self, node: Node) -> None:
+        await Future(node.world.loop)

@@ -109,8 +109,8 @@ def test_run_rejects_bad_seeds(tmp_path: Path, capsys: pytest.CaptureFixture[str
 def test_run_maps_nondeterminism_to_exit_four(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def explode(scenario: object, seed: int) -> None:
-        del scenario, seed
+    def explode(scenario: object, seed: int, **kwargs: object) -> None:
+        del scenario, seed, kwargs
         raise NondeterminismError("time.time", "fixture.py:1")
 
     monkeypatch.setattr(cli, "run", explode)

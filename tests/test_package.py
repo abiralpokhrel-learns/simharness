@@ -18,9 +18,14 @@ MODULES = (
     "simharness.incident",
     "simharness.loop",
     "simharness.net",
+    "simharness.ports",
+    "simharness.record",
     "simharness.report",
     "simharness.runner",
+    "simharness.scenarios",
     "simharness.shrink",
+    "simharness.tape",
+    "simharness.taped",
     "simharness.trace",
     "simharness.verify",
     "simharness.world",
@@ -49,7 +54,11 @@ def test_pyproject_declares_console_script() -> None:
 def test_wheel_ships_the_library_and_the_reference_pipeline() -> None:
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     packages = data["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"]
-    assert packages == ["src/simharness", "examples/consumer_sink"]
+    assert packages == [
+        "src/simharness",
+        "examples/consumer_sink",
+        "examples/taped_consumer",
+    ]
     assert data["build-system"]["build-backend"] == "hatchling.build"
 
 

@@ -34,6 +34,7 @@ class RunManifest:
     seeds: str
     command: str
     incident: str | None = None
+    tape: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -42,6 +43,7 @@ class RunManifest:
             "seeds": self.seeds,
             "command": self.command,
             "incident": self.incident,
+            "tape": self.tape,
         }
 
     @classmethod
@@ -53,6 +55,7 @@ class RunManifest:
         seeds = value.get("seeds", "")
         command = value.get("command", "")
         incident = value.get("incident")
+        tape = value.get("tape")
         if not isinstance(scenario, str) or not scenario:
             raise ValueError("manifest scenario must be a non-empty str")
         if bug is not None and not isinstance(bug, str):
@@ -61,12 +64,15 @@ class RunManifest:
             raise ValueError("manifest seeds and command must be strings")
         if incident is not None and not isinstance(incident, str):
             raise ValueError("manifest incident must be a str or null")
+        if tape is not None and not isinstance(tape, str):
+            raise ValueError("manifest tape must be a str or null")
         return cls(
             scenario=scenario,
             bug=bug,
             seeds=seeds,
             command=command,
             incident=incident,
+            tape=tape,
         )
 
 
@@ -186,6 +192,8 @@ def _replay_command(
         parts.extend(["--bug", manifest.bug])
     if manifest is not None and manifest.incident is not None:
         parts.extend(["--incident", manifest.incident])
+    if manifest is not None and manifest.tape is not None:
+        parts.extend(["--tape", Path(manifest.tape).as_posix()])
     parts.extend(
         [
             "--seed",
@@ -217,6 +225,7 @@ def _minimal_failure(
             manifest.scenario,
             manifest.bug,
             incident=_incident_rows(manifest),
+            tape=manifest.tape,
         )
         minimal = shrink(scenario, result.seed, result.plan, invariant)
         world, rerun = _execute(

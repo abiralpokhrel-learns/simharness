@@ -146,6 +146,17 @@ def _task_crash_violations(world: World) -> list[Violation]:
     return violations
 
 
+def _plan_window_ns(scenario: Scenario, duration_ns: int) -> int:
+    """Scenarios may shorten the fault-generation window, e.g. a short tape."""
+    getter = getattr(scenario, "fault_window_ns", None)
+    if not callable(getter):
+        return duration_ns
+    window = getter()
+    if isinstance(window, bool) or not isinstance(window, int) or window < 0:
+        raise ValueError("fault_window_ns() must return a non-negative int")
+    return min(duration_ns, window)
+
+
 def _execute(
     scenario: Scenario,
     seed: int,
@@ -162,7 +173,7 @@ def _execute(
             faults = generate_plan(
                 seed,
                 default_catalog(tuple(world.nodes)),
-                duration_ns,
+                _plan_window_ns(scenario, duration_ns),
             )
         else:
             faults = normalize_plan(plan)

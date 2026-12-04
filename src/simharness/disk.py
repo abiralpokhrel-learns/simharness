@@ -194,6 +194,13 @@ class SimDisk:
         corrupt[index] ^= 0xFF
         self._durable[path] = bytes(corrupt)
 
+    def snapshot(self) -> dict[str, bytes]:
+        """Return every file's visible bytes (durable plus pending writes)."""
+        paths: dict[str, None] = dict.fromkeys(self._durable)
+        for write in self._pending:
+            paths[write.path] = None
+        return {path: self._visible(path) for path in sorted(paths)}
+
     def apply_crash_policy(self) -> None:
         """Apply the configured policy to all pending writes, then clear them."""
         policy = self.crash_policy

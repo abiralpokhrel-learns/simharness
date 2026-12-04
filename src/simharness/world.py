@@ -16,6 +16,7 @@ from simharness.net import SimNet
 from simharness.trace import Event, Trace
 
 StartFunc = Callable[["Node"], Coroutine[Any, Any, None]]
+FaultListener = Callable[[str, dict[str, Any]], None]
 
 
 class Node:
@@ -67,6 +68,16 @@ class World:
         self.net = SimNet(self.loop)
         self.nodes: dict[str, Node] = {}
         self.disks: dict[str, SimDisk] = {}
+        self._fault_listeners: list[FaultListener] = []
+
+    def on_fault(self, listener: FaultListener) -> None:
+        """Register a callback invoked whenever a fault is applied to this world."""
+        self._fault_listeners.append(listener)
+
+    def notify_fault(self, kind: str, args: dict[str, Any]) -> None:
+        """Tell every registered listener about a fault that was just applied."""
+        for listener in self._fault_listeners:
+            listener(kind, dict(args))
 
     @property
     def trace(self) -> Trace:

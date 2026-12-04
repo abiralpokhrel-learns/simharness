@@ -30,3 +30,11 @@ repository.
 
 Rule violations surface as `NondeterminismError` from the runtime guards, or as
 `DivergenceError` from replay.
+
+## Recorder boundary
+
+Recording adapters (`simharness.record`, live `ConsumerIO` implementations) run outside
+`sim_guards` and may use real time, files and clients; that is how a real run is observed.
+Any pipeline program executed **inside** a run, including a taped replay, must still obey
+rules 1-13. It may only use its `ConsumerIO` ports, which the simulator backs with virtual
+time, a tape and `SimDisk`.

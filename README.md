@@ -19,6 +19,7 @@ Python 3.11+. Runtime dependencies: none.
 - [How a run works](#how-a-run-works)
 - [Install](#install)
 - [Quick start](#quick-start)
+- [Record and replay](#record-and-replay)
 - [CLI reference](#cli-reference)
 - [Exit codes](#exit-codes)
 - [Run directory](#run-directory)
@@ -53,6 +54,8 @@ simharness makes them repeatable:
   makes the failure disappear.
 - **Replay is provable.** A trace hash commits to the whole event history; a mismatch is an
   error, not a warning.
+- **Real runs become tapes.** A production-side recorder captures every delivery a ported
+  pipeline receives; replay runs the same program code against that tape with faults.
 
 ## Core concepts
 
@@ -161,20 +164,56 @@ simharness run consumer_sink --seeds 0:200 --out out-correct
 > version. Replays always print the authoritative values; treat the numbers above as
 > illustrative.
 
+## Record and replay
+
+The simulator can also replay a **real** pipeline run. The pipeline is ported to the
+`ConsumerIO` interface: receive batches, commit cursors, and use sink files. In production
+the ports are backed by real clients and `RecordingIO` captures every delivery into a
+hash-chained tape; in the simulator the same program runs against the tape and a simulated
+disk.
+
+```console
+# Record a real-time run of the bundled reference consumer.
+simharness record --out tape.jsonl --rows 200 --batch-size 10 --jitter-ms 2
+
+# Replay the same program code with faults sized to the tape.
+simharness run taped_consumer --tape tape.jsonl --seeds 0:200 --out out
+simharness run taped_consumer --tape tape.jsonl --bug no_fsync_sink --seeds 0:20 --out out-buggy
+
+# Shrink a recorded failure and replay it exactly.
+simharness shrink taped_consumer --tape tape.jsonl --bug no_fsync_sink \
+    --seed <seed> --out plan.min.json
+simharness replay taped_consumer --tape tape.jsonl --bug no_fsync_sink \
+    --seed <seed> --plan plan.min.json --expect-hash <hash from shrink>
+```
+
+Faults apply at the port boundary: drops become at-least-once retries, duplicates deliver
+again, partitions stall deliveries, and a kill/restart resumes from the last commit and
+redelivers uncommitted batches. The recorded deliveries, disk contents, commits, trace hash
+and standard invariants all replay. Reports and shrink output include `--tape`, so commands
+remain reproducible.
+
+The tape format, port contract, fault mapping, guarantees and limits are documented in
+[RECORDER.md](RECORDER.md). The bundled `LiveConsumerIO` is a local demonstration adapter;
+Kafka/Postgres adapters are the production integration point, not shipped here.
+
 ## CLI reference
 
 ```text
-simharness run <scenario> --seeds START:STOP[:STEP] [--bug NAME] [--jobs N] [--out DIR] [--json]
-simharness replay <scenario> --seed N [--bug NAME] [--incident FILE] [--plan PLAN]
-                   [--expect-hash HASH] [--save-trace FILE]
-simharness shrink <scenario> --seed N [--bug NAME] [--invariant NAME] [--out PLAN]
+simharness run <scenario> --seeds START:STOP[:STEP] [--bug NAME] [--tape FILE]
+                   [--plan PLAN] [--jobs N] [--out DIR] [--json]
+simharness replay <scenario> --seed N [--bug NAME] [--incident FILE] [--tape FILE]
+                   [--plan PLAN] [--expect-hash HASH] [--save-trace FILE]
+simharness shrink <scenario> --seed N [--bug NAME] [--tape FILE] [--invariant NAME]
+                   [--out PLAN]
+simharness record --out tape.jsonl [--rows N] [--batch-size N] [--jitter-ms N] [--bug NAME]
 simharness report --in DIR --out report.html
 simharness import <incident.jsonl> [--scenario NAME] [--bug NAME] [--seed N] [--out DIR]
 simharness lint PATH...
 ```
 
-`<scenario>` is a built-in name (`consumer_sink`) or a `module:Class` reference to a class
-implementing the `Scenario` protocol.
+`<scenario>` is a built-in name (`consumer_sink` or `taped_consumer`) or a `module:Class`
+reference to a class implementing the `Scenario` protocol.
 
 ### `run`
 
@@ -189,6 +228,8 @@ simharness run consumer_sink --seeds 0:1000:10 --jobs 4 --json
 | --- | --- |
 | `--seeds` | `START:STOP[:STEP]`. `64:65` runs seed 64 only; the stop bound is exclusive. |
 | `--bug` | Scenario variant, e.g. one of the four `consumer_sink` variants. |
+| `--tape` | Replay a recorded tape (requires the `taped_consumer` scenario). |
+| `--plan` | Apply this exact fault plan to every seed instead of generating one. |
 | `--jobs` | Run seeds in that many worker processes (`spawn`); results stay in seed order. Default `1`. |
 | `--out` | Output directory. Default `out`. |
 | `--json` | Emit one canonical-JSON `RunResult` per line on stdout. Progress and replay hints go to stderr. |
@@ -212,6 +253,7 @@ simharness replay consumer_sink --seed 64 --save-trace trace.jsonl
 | `--expect-hash` | Expected final trace hash. A mismatch exits `3`. |
 | `--save-trace` | Write the trace as JSONL, one event plus its running hash per line. |
 | `--incident` | Use an incident file as the input data (see below). |
+| `--tape` | Replay a recorded tape (requires `taped_consumer`). |
 
 `replay` checks the hash after running; the lower-level `simharness.trace.replay()` can also
 compare event by event and raise `DivergenceError` at the first differing index.
@@ -229,9 +271,23 @@ simharness shrink consumer_sink --bug commit_before_write --seed 64 \
 | --- | --- |
 | `--invariant` | Target one invariant. Default: any violation counts as failure. |
 | `--out` | Where to write the minimal plan. Default `plan.min.json`. |
+| `--tape` | Shrink a failure from a recorded tape (requires `taped_consumer`). |
 
 The result is 1-minimal: dropping any single fault makes the target disappear. The command
 prints the minimal plan's trace hash and a ready-to-run replay command.
+
+### `record`
+
+Record a live run of the bundled reference consumer into a tape:
+
+```console
+simharness record --out tape.jsonl --rows 200 --batch-size 10 --jitter-ms 2
+simharness record --out bad-day.jsonl --rows 200 --bug commit_before_write
+```
+
+The reference adapter uses asyncio and the local filesystem. The recorder SDK
+(`simharness.record.record_program`) and tape format are reusable by production adapters;
+see [RECORDER.md](RECORDER.md).
 
 ### `report`
 
@@ -288,7 +344,7 @@ Lint parses files with `ast` and reports `time.time`, `random.random`, `os.urand
 
 ```text
 out/
-├── manifest.json          # scenario, bug, seed range, command, incident path
+├── manifest.json          # scenario, bug, seed range, command, incident/tape path
 ├── results.jsonl          # one RunResult per line, seed order
 └── plans/
     └── 64.json            # saved fault plan for each failing seed
@@ -484,13 +540,18 @@ src/simharness/
   verify.py    # Invariant, Violation, seven built-ins, drift
   shrink.py    # ddmin, argument minimization, 1-minimality
   runner.py    # Scenario protocol, run(), run_many(), RunResult
-  scenarios.py # built-in name / module:Class resolution
+  scenarios.py # built-in name / tape / module:Class resolution
   incident.py  # JSONL incident validation and canonical writing
+  tape.py      # versioned, hash-chained recording tapes
+  ports.py     # ConsumerIO / PipelineProgram port contracts
+  record.py    # RecordingIO and record_program recorder SDK
+  taped.py     # TapeIO, TapeScenario, tape fault adaptation
   report.py    # self-contained HTML report
   cli.py       # argparse entry point
 examples/consumer_sink/   # reference pipeline and variants
+examples/taped_consumer/  # ported consumer, live adapter, projector
 examples/incident.jsonl   # sample incident input
-tests/                    # invariants, determinism, acceptance, shrink, CLI, report
+tests/                    # invariants, determinism, acceptance, record/replay, CLI, report
 tests/golden/             # committed seed -> trace hash files
 ```
 
@@ -533,7 +594,8 @@ python -m mypy --strict src tests examples
 
 The suite covers the 1000-seed acceptance run for every variant, ten reruns of every
 failure, golden trace hashes for ten seeds, subprocess determinism, shrink 1-minimality,
-runtime guards and lint, the CLI exit codes, the report, and incident import.
+runtime guards and lint, the CLI exit codes, the report, incident import, and record/replay
+tape fidelity.
 
 CI runs these checks on Ubuntu, macOS, and Windows with Python 3.11 and 3.12, with
 `PYTHONHASHSEED=0`.
@@ -542,17 +604,25 @@ CI runs these checks on Ubuntu, macOS, and Windows with Python 3.11 and 3.12, wi
 
 simharness is deliberately small:
 
-- It simulates only code written against its `World`/`SimLoop` APIs. It does not intercept
-  syscalls or simulate arbitrary third-party code.
-- There are no real Kafka or Postgres adapters, no cloud service, auth, billing, GUI, or ML.
+- It simulates only code written against its `World`/`SimLoop` APIs, and replays only
+  programs ported to `ConsumerIO`. It does not intercept syscalls or run unmodified
+  third-party clients.
+- A tape records deliveries and timing, not the full external world. Sink behavior is a
+  simulated disk and broker behavior is modeled as at-least-once, not copied from Kafka.
+- No real Kafka or Postgres adapters ship; the bundled live adapter is a local
+  demonstration. Production adapters implement `ConsumerIO` (see [RECORDER.md](RECORDER.md)).
+- There are no cloud, auth, billing, GUI, or ML features.
 - Time is virtual; a run never waits in real time.
 - One run is single-threaded. `--jobs` uses separate OS processes for parallel seeds.
 - The fault catalog is fixed at ten kinds; partitions are between two node groups.
 - Reports are single files capped at 1 MB.
+- Tape payloads are base64 JSONL; production-volume segmenting and retention are not built.
 
 ## Status
 
-v0.1.0, complete through milestone **M10**:
+v0.1.0, complete through milestone **M10**, plus the first recorder milestone (**R1**):
+port-based recording, hash-chained tapes, taped replay with fault injection, shrink and
+report compatibility.
 
 | Milestone | Scope |
 | --- | --- |
@@ -567,3 +637,4 @@ v0.1.0, complete through milestone **M10**:
 | M8 | CLI and static HTML report |
 | M9 | Incident import and drift |
 | M10 | Packaging and clean-venv install |
+| R1 | Recorder: ports, hash-chained tapes, live recording, tape replay with faults |

@@ -10,6 +10,7 @@ import sys
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from simharness import __version__
 from simharness.faults import Fault, load_plan, save_plan
@@ -52,28 +53,41 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     run_parser = subparsers.add_parser("run", help="run seeds and record results")
-    run_parser.add_argument("scenario", help="consumer_sink or module:Class")
+    run_parser.add_argument("scenario", help="consumer_sink, taped_consumer or module:Class")
     run_parser.add_argument("--seeds", required=True, help="seed range, e.g. 0:1000")
     run_parser.add_argument("--bug", help="bug variant for the scenario")
+    run_parser.add_argument("--tape", help="recorded tape for taped_consumer")
+    run_parser.add_argument("--plan", help="exact fault plan to apply to every seed")
     run_parser.add_argument("--jobs", type=_positive_int, default=1, help="worker processes")
     run_parser.add_argument("--out", default="out", help="output directory")
     run_parser.add_argument("--json", action="store_true", help="emit result JSON lines")
 
     replay_parser = subparsers.add_parser("replay", help="replay one seed and verify it")
-    replay_parser.add_argument("scenario", help="consumer_sink or module:Class")
+    replay_parser.add_argument("scenario", help="consumer_sink, taped_consumer or module:Class")
     replay_parser.add_argument("--bug", help="bug variant for the scenario")
     replay_parser.add_argument("--incident", help="incident JSONL used as input data")
+    replay_parser.add_argument("--tape", help="recorded tape for taped_consumer")
     replay_parser.add_argument("--seed", type=_seed_int, required=True)
     replay_parser.add_argument("--plan", help="saved fault plan")
     replay_parser.add_argument("--expect-hash", help="expected final trace hash")
     replay_parser.add_argument("--save-trace", help="write the trace as JSONL")
 
     shrink_parser = subparsers.add_parser("shrink", help="shrink a failing fault plan")
-    shrink_parser.add_argument("scenario", help="consumer_sink or module:Class")
+    shrink_parser.add_argument("scenario", help="consumer_sink, taped_consumer or module:Class")
     shrink_parser.add_argument("--bug", help="bug variant for the scenario")
+    shrink_parser.add_argument("--tape", help="recorded tape for taped_consumer")
     shrink_parser.add_argument("--seed", type=_seed_int, required=True)
     shrink_parser.add_argument("--invariant", help="target invariant (default: any)")
     shrink_parser.add_argument("--out", default="plan.min.json", help="minimal plan path")
+
+    record_parser = subparsers.add_parser("record", help="record a live run into a tape")
+    record_parser.add_argument("--out", default="tape.jsonl", help="tape output path")
+    record_parser.add_argument("--rows", type=_positive_int, default=500, help="source rows")
+    record_parser.add_argument("--batch-size", type=_positive_int, default=10)
+    record_parser.add_argument(
+        "--jitter-ms", type=_seed_int, default=2, help="maximum real broker jitter"
+    )
+    record_parser.add_argument("--bug", help="plant a bug in the recorded program")
 
     report_parser = subparsers.add_parser("report", help="build a static HTML report")
     report_parser.add_argument("--in", dest="input_dir", required=True, help="run directory")
@@ -113,25 +127,29 @@ def _parse_seeds(text: str) -> list[int]:
         raise ValueError(f"invalid --seeds {text!r}; expected start:stop[:step]") from exc
 
 
-def _run_seed(task: tuple[str, str | None, int]) -> RunResult:
-    scenario_spec, bug, seed = task
-    return run(resolve_scenario(scenario_spec, bug), seed)
+def _run_seed(
+    task: tuple[str, str | None, str | None, list[dict[str, Any]] | None, int],
+) -> RunResult:
+    scenario_spec, bug, tape, plan, seed = task
+    return run(resolve_scenario(scenario_spec, bug, tape=tape), seed, plan=plan)
 
 
 def _iter_results(
     scenario_spec: str,
     bug: str | None,
+    tape: str | None,
+    plan: list[dict[str, Any]] | None,
     seeds: Sequence[int],
     jobs: int,
 ) -> Iterator[RunResult]:
     if not seeds:
         return
     if jobs == 1:
-        scenario = resolve_scenario(scenario_spec, bug)
+        scenario = resolve_scenario(scenario_spec, bug, tape=tape)
         for seed in seeds:
-            yield run(scenario, seed)
+            yield run(scenario, seed, plan=plan)
         return
-    tasks = [(scenario_spec, bug, seed) for seed in seeds]
+    tasks = [(scenario_spec, bug, tape, plan, seed) for seed in seeds]
     chunksize = max(1, len(tasks) // (jobs * 4))
     context = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(max_workers=jobs, mp_context=context) as pool:
@@ -145,12 +163,15 @@ def _replay_command(
     plan_path: Path,
     trace_hash: str,
     incident: str | None = None,
+    tape: str | None = None,
 ) -> str:
     parts = ["simharness", "replay", scenario_spec]
     if bug is not None:
         parts.extend(["--bug", bug])
     if incident is not None:
         parts.extend(["--incident", incident])
+    if tape is not None:
+        parts.extend(["--tape", Path(tape).as_posix()])
     parts.extend(
         [
             "--seed",
@@ -166,7 +187,9 @@ def _replay_command(
 
 def _cmd_run(args: argparse.Namespace, command: str) -> int:
     seeds = _parse_seeds(args.seeds)
-    resolve_scenario(args.scenario, args.bug)
+    tape = None if args.tape is None else Path(args.tape).as_posix()
+    resolve_scenario(args.scenario, args.bug, tape=tape)
+    plan = None if args.plan is None else [fault.to_json() for fault in load_plan(args.plan)]
     output = Path(args.out)
     plans_dir = output / "plans"
     plans_dir.mkdir(parents=True, exist_ok=True)
@@ -177,13 +200,16 @@ def _cmd_run(args: argparse.Namespace, command: str) -> int:
             bug=args.bug,
             seeds=args.seeds,
             command=command,
+            tape=tape,
         ),
     )
     results_path = output / "results.jsonl"
     failing = 0
     total = 0
     with results_path.open("w", encoding="utf-8") as results_file:
-        for result in _iter_results(args.scenario, args.bug, seeds, args.jobs):
+        for result in _iter_results(
+            args.scenario, args.bug, tape, plan, seeds, args.jobs
+        ):
             total += 1
             payload = result.to_json()
             results_file.write(canonical_json(payload) + "\n")
@@ -199,6 +225,7 @@ def _cmd_run(args: argparse.Namespace, command: str) -> int:
                     result.seed,
                     plan_path,
                     result.trace_hash,
+                    tape=tape,
                 )
                 stream = sys.stderr if args.json else sys.stdout
                 stream.write(f"seed {result.seed}: {len(result.violations)} violation(s)\n")
@@ -210,7 +237,7 @@ def _cmd_run(args: argparse.Namespace, command: str) -> int:
 
 def _cmd_replay(args: argparse.Namespace) -> int:
     incident = None if args.incident is None else load_incident(args.incident)
-    scenario = resolve_scenario(args.scenario, args.bug, incident=incident)
+    scenario = resolve_scenario(args.scenario, args.bug, incident=incident, tape=args.tape)
     plan = None if args.plan is None else [fault.to_json() for fault in load_plan(args.plan)]
     world, result = _execute(scenario, args.seed, plan)
     if args.save_trace:
@@ -233,7 +260,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
 
 def _cmd_shrink(args: argparse.Namespace) -> int:
-    scenario = resolve_scenario(args.scenario, args.bug)
+    scenario = resolve_scenario(args.scenario, args.bug, tape=args.tape)
     original = run(scenario, args.seed)
     if args.invariant is None:
         if not original.violations:
@@ -255,7 +282,14 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
     output.parent.mkdir(parents=True, exist_ok=True)
     save_plan(output, minimal)
     rerun = run(scenario, args.seed, plan=[fault.to_json() for fault in minimal])
-    replay = _replay_command(args.scenario, args.bug, args.seed, output, rerun.trace_hash)
+    replay = _replay_command(
+        args.scenario,
+        args.bug,
+        args.seed,
+        output,
+        rerun.trace_hash,
+        tape=args.tape,
+    )
     sys.stdout.write(
         f"shrink: {len(original.plan)} -> {len(minimal)} fault(s); "
         f"trace_hash={rerun.trace_hash}\n"
@@ -267,6 +301,27 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
 def _cmd_report(args: argparse.Namespace, command: str) -> int:
     path = generate_report(args.input_dir, args.out, command=command)
     sys.stdout.write(f"report: {path}\n")
+    return 0
+
+
+def _cmd_record(args: argparse.Namespace) -> int:
+    from taped_consumer.live import record_demo
+
+    tape = record_demo(
+        args.out,
+        rows=args.rows,
+        batch_size=args.batch_size,
+        jitter_ns=args.jitter_ms * 1_000_000,
+        bug=args.bug or "correct",
+    )
+    path = Path(args.out).as_posix()
+    sys.stdout.write(
+        f"record: {len(tape.deliveries)} delivery(s); "
+        f"hash={tape.hash}; tape={path}\n"
+    )
+    sys.stdout.write(
+        f"run: simharness run taped_consumer --tape {path} --seeds 0:10 --out out\n"
+    )
     return 0
 
 
@@ -358,6 +413,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_shrink(args)
         if args.command == "report":
             return _cmd_report(args, command)
+        if args.command == "record":
+            return _cmd_record(args)
         if args.command == "import":
             return _cmd_import(args, command)
         if args.command == "lint":

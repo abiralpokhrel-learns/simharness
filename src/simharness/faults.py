@@ -220,6 +220,7 @@ def apply_fault(world: World, fault: Fault) -> None:
         name = _str_arg(args, "node")
         if name in world.nodes:
             world.clock_skew(name, _int_arg(args, "offset_ns"))
+    world.notify_fault(kind, dict(args))
 
 
 def _log_fault(world: World, fault: Fault) -> None:

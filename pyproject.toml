@@ -31,7 +31,7 @@ dev = [
 simharness = "simharness.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/simharness", "examples/consumer_sink"]
+packages = ["src/simharness", "examples/consumer_sink", "examples/taped_consumer"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
