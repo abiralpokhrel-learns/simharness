@@ -16,6 +16,7 @@ MODULES = (
     "simharness.faults",
     "simharness.guards",
     "simharness.incident",
+    "simharness.kafka",
     "simharness.loop",
     "simharness.net",
     "simharness.ports",

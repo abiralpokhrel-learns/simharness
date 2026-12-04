@@ -100,6 +100,32 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser.add_argument("--seed", type=_seed_int, default=0, help="run seed")
     import_parser.add_argument("--out", default="out", help="output directory")
 
+    kafka_parser = subparsers.add_parser(
+        "kafka-record", help="shadow-record a real Kafka consumer into a tape"
+    )
+    kafka_parser.add_argument("--brokers", required=True, help="bootstrap.servers")
+    kafka_parser.add_argument("--topic", required=True, help="topic to consume")
+    kafka_parser.add_argument("--group", default="simharness-shadow", help="consumer group")
+    kafka_parser.add_argument("--out", default="kafka-tape.jsonl", help="tape output path")
+    kafka_parser.add_argument("--max-polls", type=_positive_int, default=100)
+    kafka_parser.add_argument("--timeout-ms", type=_positive_int, default=500)
+    kafka_parser.add_argument("--commit-every", type=_seed_int, default=10)
+    kafka_parser.add_argument(
+        "--from-beginning", action="store_true", help="auto.offset.reset=earliest"
+    )
+    kafka_parser.add_argument(
+        "--option",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="extra Kafka client option (repeatable)",
+    )
+
+    verify_parser = subparsers.add_parser(
+        "tape-verify", help="validate a Kafka shadow tape and print its summary"
+    )
+    verify_parser.add_argument("tape", help="interaction tape path")
+
     lint_parser = subparsers.add_parser(
         "lint", help="flag nondeterministic calls that runtime guards cannot intercept"
     )
@@ -325,6 +351,57 @@ def _cmd_record(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_options(values: Sequence[str]) -> dict[str, str]:
+    options: dict[str, str] = {}
+    for item in values:
+        key, separator, value = item.partition("=")
+        if not separator or not key or not value:
+            raise ValueError(f"invalid --option {item!r}; expected KEY=VALUE")
+        options[key] = value
+    return options
+
+
+def _cmd_kafka_record(args: argparse.Namespace) -> int:
+    from simharness.kafka import record_kafka_topic
+
+    try:
+        tape, records = record_kafka_topic(
+            brokers=args.brokers,
+            topic=args.topic,
+            group=args.group,
+            out=args.out,
+            max_polls=args.max_polls,
+            timeout_ms=args.timeout_ms,
+            commit_every=args.commit_every,
+            from_beginning=args.from_beginning,
+            options=_parse_options(args.option),
+        )
+    except RuntimeError as exc:
+        sys.stderr.write(f"simharness: {exc}\n")
+        return 2
+    path = Path(args.out).as_posix()
+    sys.stdout.write(
+        f"kafka-record: {len(tape.events)} event(s), {records} record(s); "
+        f"hash={tape.hash}; tape={path}\n"
+    )
+    sys.stdout.write(f"verify: simharness tape-verify {path}\n")
+    return 0
+
+
+def _cmd_tape_verify(args: argparse.Namespace) -> int:
+    from simharness.kafka import verify_kafka_tape_path
+
+    summary = verify_kafka_tape_path(args.tape)
+    sys.stdout.write(
+        f"tape: {summary.events} event(s), {summary.polls} poll(s), "
+        f"{summary.records} record(s), {summary.commits} commit(s), "
+        f"{summary.produce_acks} produce ack(s)\n"
+    )
+    sys.stdout.write(f"partitions: {', '.join(summary.partitions) or '-'}\n")
+    sys.stdout.write(f"digest: {summary.digest}\n")
+    return 0
+
+
 def _cmd_import(args: argparse.Namespace, command: str) -> int:
     rows = load_incident(args.incident)
     output = Path(args.out)
@@ -415,6 +492,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_report(args, command)
         if args.command == "record":
             return _cmd_record(args)
+        if args.command == "kafka-record":
+            return _cmd_kafka_record(args)
+        if args.command == "tape-verify":
+            return _cmd_tape_verify(args)
         if args.command == "import":
             return _cmd_import(args, command)
         if args.command == "lint":

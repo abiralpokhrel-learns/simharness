@@ -26,6 +26,7 @@ dev = [
   "ruff>=0.6",
   "mypy>=1.11",
 ]
+kafka = ["confluent-kafka>=2.3"]
 
 [project.scripts]
 simharness = "simharness.cli:main"

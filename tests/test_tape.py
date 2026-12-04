@@ -167,6 +167,99 @@ def test_context_manager_aborts_a_failed_recording(tmp_path: Path) -> None:
         Tape.load(path)
 
 
+def write_event_tape(path: Path) -> Path:
+    with TapeWriter(
+        path,
+        program="demo.kafka:Consumer",
+        stream=None,
+        meta={"topic": "orders"},
+        config={"bootstrap.servers": "localhost:9092", "group.id": "shadow"},
+        nondeterminism=["wall_clock", "broker_assignment", "poll_batch_boundaries"],
+    ) as writer:
+        writer.event(0, "subscribe", {"topics": ["orders"]})
+        writer.event(10, "poll", {"records": []})
+        writer.event(20, "commit", {"offsets": [{"topic": "orders", "partition": 0, "offset": 3}]})
+    return path
+
+
+def test_event_tape_roundtrip(tmp_path: Path) -> None:
+    tape = Tape.load(write_event_tape(tmp_path / "events.jsonl"))
+    assert tape.version == 2
+    assert tape.stream is None
+    assert tape.deliveries == ()
+    assert [event.op for event in tape.events] == ["subscribe", "poll", "commit"]
+    assert tape.events[0].data == {"topics": ["orders"]}
+    assert tape.events[2].data["offsets"][0]["offset"] == 3
+    assert tape.config["group.id"] == "shadow"
+    assert tape.nondeterminism == (
+        "wall_clock",
+        "broker_assignment",
+        "poll_batch_boundaries",
+    )
+    assert tape.duration_ns == 20
+    assert len(tape.hash) == 64
+
+
+def test_event_tape_detects_tampering(tmp_path: Path) -> None:
+    path = write_event_tape(tmp_path / "events.jsonl")
+    lines = path.read_text(encoding="utf-8").splitlines()
+    record = json.loads(lines[1])
+    record["op"] = "poll"
+    lines[1] = json.dumps(record)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(TapeError, match="hash mismatch"):
+        Tape.load(path)
+
+
+def test_event_tape_validates_events_and_metadata(tmp_path: Path) -> None:
+    with TapeWriter(tmp_path / "a.jsonl", program="p", stream=None) as writer:
+        with pytest.raises(ValueError, match="op"):
+            writer.event(0, "", {})
+        with pytest.raises(TapeError, match="floats"):
+            writer.event(0, "poll", {"ratio": 1.5})
+        with pytest.raises(ValueError, match="decrease"):
+            writer.event(5, "poll", {})
+            writer.event(1, "poll", {})
+
+    with pytest.raises(ValueError, match="nondeterminism"):
+        TapeWriter(tmp_path / "b.jsonl", program="p", stream=None, nondeterminism="clock")
+    with pytest.raises(TapeError, match="unique"):
+        TapeWriter(
+            tmp_path / "c.jsonl",
+            program="p",
+            stream=None,
+            nondeterminism=["clock", "clock"],
+        )
+    with pytest.raises(ValueError, match="config and nondeterminism"):
+        TapeWriter(tmp_path / "d.jsonl", program="p", config={"a": 1})
+
+    with (
+        TapeWriter(tmp_path / "e.jsonl", program="p") as delivery_writer,
+        pytest.raises(RuntimeError, match="event tapes"),
+    ):
+        delivery_writer.event(0, "poll", {})
+    with (
+        TapeWriter(tmp_path / "f.jsonl", program="p", stream=None) as event_writer,
+        pytest.raises(RuntimeError, match="delivery tapes"),
+    ):
+        event_writer.append(0, b"x")
+
+
+def test_event_tape_rejects_unknown_records_and_truncation(tmp_path: Path) -> None:
+    path = write_event_tape(tmp_path / "events.jsonl")
+    lines = path.read_text(encoding="utf-8").splitlines()
+    lines.insert(1, json.dumps({"type": "mystery", "hash": "0" * 64}))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(TapeError, match="unknown record type"):
+        Tape.load(path)
+
+    path = write_event_tape(tmp_path / "truncated.jsonl")
+    lines = path.read_text(encoding="utf-8").splitlines()
+    path.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+    with pytest.raises(TapeError, match="truncated"):
+        Tape.load(path)
+
+
 def test_header_hash_uses_the_documented_seed() -> None:
     header = {"type": "header", "format": TAPE_FORMAT}
     expected = _hash_record(TAPE_GENESIS, header)

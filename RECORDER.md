@@ -53,6 +53,22 @@ A tape is canonical JSONL with a SHA-256 hash chain:
 - An aborted recording never gets an end record, so it can never be mistaken for
   a complete tape.
 
+## Interaction tapes and Kafka shadow
+
+Delivery tapes (v1) feed the ported-consumer replay. Real clients need richer records, so
+v2 **interaction tapes** store typed events instead: `subscribe`, `assign`, `revoke`, `lost`,
+`poll`, `poll_error`, `commit`, `commit_error`, `produce_send`, `produce_ack`,
+`produce_error`, `flush`, `close`. The header carries the client config (secrets redacted)
+and an explicit nondeterminism inventory. Both versions share the same hash chain and end
+marker; `Tape.load` validates both.
+
+The first real adapter is a Kafka **shadow recorder**: it wraps `confluent_kafka` and
+records every client interaction without virtualising the broker. `simharness tape-verify`
+checks the recorded poll/commit/ack sequence, monotonic offsets, rebalance records and the
+closing event, and prints a deterministic digest. See [KAFKA.md](KAFKA.md). Full virtualised
+Kafka replay, broker semantics (partitions, rebalances, ISR) and differential execution are
+the next step, not part of the current shadow milestone.
+
 ## Recording
 
 ```python
@@ -138,8 +154,9 @@ the default 60 s run, so faults land during the recorded traffic.
   Programs that keep essential state only in memory will fail under kill faults,
   correctly.
 - The program and projector must be importable by module path at replay time.
-- No Kafka or Postgres adapters ship with this repository. The local adapter is
-  a demonstration; production adapters are the next integration step.
+- Kafka has a **shadow** adapter ([KAFKA.md](KAFKA.md)): it records real client
+  interactions but does not replay broker semantics yet. No Postgres adapter ships. The
+  bundled `LiveConsumerIO` is a local demonstration.
 - Payloads are base64 JSONL. A full production day at volume needs segmenting,
   compression and retention policy; that work is not done.
 - The recorder SDK is Python. The tape format is language-neutral JSONL, but

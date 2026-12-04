@@ -110,6 +110,12 @@ For development (adds pytest, hypothesis, ruff, and mypy):
 python -m pip install -e ".[dev]"
 ```
 
+Kafka shadow recording needs the optional client:
+
+```console
+python -m pip install -e ".[kafka]"
+```
+
 Installing the project also ships the `consumer_sink` example package, so the built-in
 scenario works from any directory.
 
@@ -195,7 +201,27 @@ remain reproducible.
 
 The tape format, port contract, fault mapping, guarantees and limits are documented in
 [RECORDER.md](RECORDER.md). The bundled `LiveConsumerIO` is a local demonstration adapter;
-Kafka/Postgres adapters are the production integration point, not shipped here.
+the Kafka shadow recorder ([KAFKA.md](KAFKA.md)) is the first real adapter, and Postgres is
+the next integration point.
+
+### Kafka shadow recording
+
+The first real adapter records a live Kafka consumer without virtualising it: every poll
+result, offset commit, rebalance callback, produce ack and client error goes into a v2
+interaction tape, together with the client config (secrets redacted) and an explicit
+nondeterminism inventory.
+
+```console
+python -m pip install -e ".[kafka]"
+simharness kafka-record --brokers localhost:9092 --topic orders --group simharness-shadow \
+    --from-beginning --max-polls 100 --out kafka-tape.jsonl
+simharness tape-verify kafka-tape.jsonl
+```
+
+`tape-verify` checks the interaction sequence for monotonic offsets, valid rebalance
+records, a terminating close event and a complete inventory, and prints a deterministic
+digest. See [KAFKA.md](KAFKA.md) for the recorded operations, wrapper API, verification and
+the remaining replay limits.
 
 ## CLI reference
 
@@ -207,6 +233,9 @@ simharness replay <scenario> --seed N [--bug NAME] [--incident FILE] [--tape FIL
 simharness shrink <scenario> --seed N [--bug NAME] [--tape FILE] [--invariant NAME]
                    [--out PLAN]
 simharness record --out tape.jsonl [--rows N] [--batch-size N] [--jitter-ms N] [--bug NAME]
+simharness kafka-record --brokers HOST:PORT --topic NAME [--group NAME] [--out FILE]
+                   [--max-polls N] [--timeout-ms N] [--commit-every N] [--from-beginning]
+simharness tape-verify FILE
 simharness report --in DIR --out report.html
 simharness import <incident.jsonl> [--scenario NAME] [--bug NAME] [--seed N] [--out DIR]
 simharness lint PATH...
@@ -288,6 +317,27 @@ simharness record --out bad-day.jsonl --rows 200 --bug commit_before_write
 The reference adapter uses asyncio and the local filesystem. The recorder SDK
 (`simharness.record.record_program`) and tape format are reusable by production adapters;
 see [RECORDER.md](RECORDER.md).
+
+### `kafka-record`
+
+Record a real Kafka consumer's interactions into a v2 shadow tape:
+
+```console
+simharness kafka-record --brokers localhost:9092 --topic orders \
+    --group simharness-shadow --from-beginning --max-polls 100 \
+    --out kafka-tape.jsonl
+```
+
+This requires the optional `kafka` extra. It is an observation supervisor; to shadow an
+existing pipeline, wrap its consumer with `ShadowKafkaConsumer`. See [KAFKA.md](KAFKA.md).
+
+### `tape-verify`
+
+Validate a Kafka interaction tape and print a summary and deterministic digest:
+
+```console
+simharness tape-verify kafka-tape.jsonl
+```
 
 ### `report`
 
@@ -542,9 +592,10 @@ src/simharness/
   runner.py    # Scenario protocol, run(), run_many(), RunResult
   scenarios.py # built-in name / tape / module:Class resolution
   incident.py  # JSONL incident validation and canonical writing
-  tape.py      # versioned, hash-chained recording tapes
+  tape.py      # versioned, hash-chained recording tapes (v1 deliveries, v2 events)
   ports.py     # ConsumerIO / PipelineProgram port contracts
   record.py    # RecordingIO and record_program recorder SDK
+  kafka.py     # Kafka shadow recorder and confluent-kafka adapter
   taped.py     # TapeIO, TapeScenario, tape fault adaptation
   report.py    # self-contained HTML report
   cli.py       # argparse entry point
@@ -600,6 +651,13 @@ tape fidelity.
 CI runs these checks on Ubuntu, macOS, and Windows with Python 3.11 and 3.12, with
 `PYTHONHASHSEED=0`.
 
+The Kafka adapter has an opt-in real-broker integration test:
+
+```console
+python -m pip install -e ".[kafka]"
+SIMHARNESS_KAFKA_BROKERS=localhost:9092 python -m pytest tests/test_kafka_integration.py
+```
+
 ## Scope and limitations
 
 simharness is deliberately small:
@@ -609,8 +667,9 @@ simharness is deliberately small:
   third-party clients.
 - A tape records deliveries and timing, not the full external world. Sink behavior is a
   simulated disk and broker behavior is modeled as at-least-once, not copied from Kafka.
-- No real Kafka or Postgres adapters ship; the bundled live adapter is a local
-  demonstration. Production adapters implement `ConsumerIO` (see [RECORDER.md](RECORDER.md)).
+- The Kafka adapter is **shadow-only**: it observes and records a real consumer but does not
+  replay broker semantics yet.
+- No Postgres adapter ships; Kafka shadow recording is the first real adapter.
 - There are no cloud, auth, billing, GUI, or ML features.
 - Time is virtual; a run never waits in real time.
 - One run is single-threaded. `--jobs` uses separate OS processes for parallel seeds.
@@ -620,9 +679,9 @@ simharness is deliberately small:
 
 ## Status
 
-v0.1.0, complete through milestone **M10**, plus the first recorder milestone (**R1**):
+v0.1.0, complete through milestone **M10**, plus recorder milestones **R1** and **R2**:
 port-based recording, hash-chained tapes, taped replay with fault injection, shrink and
-report compatibility.
+report compatibility, and Kafka shadow recording with an interaction-tape verifier.
 
 | Milestone | Scope |
 | --- | --- |
@@ -638,3 +697,4 @@ report compatibility.
 | M9 | Incident import and drift |
 | M10 | Packaging and clean-venv install |
 | R1 | Recorder: ports, hash-chained tapes, live recording, tape replay with faults |
+| R2 | Kafka shadow recorder: v2 interaction tapes, poll/commit/rebalance/ack capture, tape verifier |

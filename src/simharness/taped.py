@@ -243,7 +243,12 @@ class TapeScenario:
         self._program = program
         self._projector = projector
         self._crash_policy = crash_policy
-        self._stream = tape.stream if stream is None else stream
+        selected_stream = tape.stream if stream is None else stream
+        if selected_stream is None:
+            raise ValueError("taped replay requires a delivery tape with a stream")
+        if not tape.deliveries:
+            raise ValueError("taped replay requires at least one recorded delivery")
+        self._stream: str = selected_stream
         self._consumer = consumer
         self._broker = broker
         self._io: TapeIO | None = None
