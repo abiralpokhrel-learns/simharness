@@ -64,6 +64,11 @@ class SimDisk:
         return len(self._pending)
 
     @property
+    def stall_ns(self) -> int:
+        """Current per-operation virtual stall, in nanoseconds."""
+        return self._stall_ns
+
+    @property
     def durable_paths(self) -> tuple[str, ...]:
         """Durable paths in sorted order."""
         return tuple(sorted(self._durable))

@@ -84,8 +84,8 @@ class TimeScenario:
 
 
 def test_run_is_deterministic_and_verifies() -> None:
-    first = run(ToyScenario(), 42)
-    second = run(ToyScenario(), 42)
+    first = run(ToyScenario(), 42, plan=[])
+    second = run(ToyScenario(), 42, plan=[])
 
     assert first == second
     assert first.stop_reason == "idle"
@@ -97,21 +97,36 @@ def test_run_is_deterministic_and_verifies() -> None:
 
 
 def test_custom_invariant_violations_are_reported() -> None:
-    result = run(BadInvariantScenario(), 0)
+    result = run(BadInvariantScenario(), 0, plan=[])
     assert [violation.invariant for violation in result.violations] == ["bad"]
     assert result.violations[0].message == "expected failure"
     assert result.violations[0].evidence == {"state": "x"}
 
 
 def test_task_crash_becomes_a_violation() -> None:
-    result = run(CrashScenario(), 0)
+    result = run(CrashScenario(), 0, plan=[])
     assert [violation.invariant for violation in result.violations] == ["task_crashed"]
     assert "kaboom" in result.violations[0].message
 
 
 def test_run_many_yields_sorted_seeds() -> None:
-    results = list(run_many(ToyScenario(), [3, 1, 2]))
+    results = list(run_many(ToyScenario(), [3, 1, 2], plan=[]))
     assert [result.seed for result in results] == [1, 2, 3]
+
+
+def test_run_generates_a_plan_when_none_is_given() -> None:
+    first = run(ToyScenario(), 42)
+    second = run(ToyScenario(), 42)
+    assert first.plan
+    assert first.plan == second.plan
+    assert first.trace_hash == second.trace_hash
+
+
+def test_run_uses_an_explicit_plan_exactly() -> None:
+    plan = [{"at_ns": 5, "kind": "clock_skew", "args": {"node": "n", "offset_ns": 7}}]
+    result = run(ToyScenario(), 42, plan=plan)
+    assert result.plan == plan
+    assert len(result.trace_hash) == 64
 
 
 def test_run_requires_hash_seed(monkeypatch: pytest.MonkeyPatch) -> None:

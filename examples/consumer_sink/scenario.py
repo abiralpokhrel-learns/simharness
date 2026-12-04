@@ -21,7 +21,6 @@ from consumer_sink.model import (
     make_source_rows,
     parse_sink_rows,
     parse_source_rows,
-    source_row_from,
     transform_row,
 )
 from consumer_sink.store import BrokerStore, SinkStore
@@ -49,7 +48,7 @@ PRODUCE_TIMEOUT_NS = 500_000_000
 FETCH_TIMEOUT_NS = 500_000_000
 FETCH_POLL_NS = 20_000_000
 WRITE_TIMEOUT_NS = 500_000_000
-POLL_NS = 2_000_000
+POLL_NS = 10_000_000
 TOKEN_GENERATION_STRIDE = 1_000_000
 
 
@@ -123,19 +122,21 @@ class ConsumerSinkScenario:
         world = node.world
         rng = world.rng("app")
         base = node.generation * TOKEN_GENERATION_STRIDE
-        for index, row in enumerate(self._source):
+        for start in range(0, len(self._source), self.batch_size):
+            batch = self._source[start : start + self.batch_size]
             await world.loop.sleep(rng.randrange(0, PRODUCE_JITTER_NS))
-            token = base + index
-            payload = encode_message({"type": "produce", "token": token, "row": row})
+            token = base + start // self.batch_size
+            payload = encode_message(
+                {"type": "produce", "token": token, "rows": batch, "total": len(self._source)}
+            )
             while True:
                 world.net.send("producer", "broker", payload)
                 ack = await self._recv_matching(node, "produce_ack", token, PRODUCE_TIMEOUT_NS)
                 if ack is not None:
                     break
             world.log(
-                "produced",
-                partition=row["partition"],
-                offset=row["offset"],
+                "produced_batch",
+                rows=len(batch),
                 generation=node.generation,
             )
         world.log("producer_done", generation=node.generation)
@@ -172,26 +173,25 @@ class ConsumerSinkScenario:
         self, node: Node, store: BrokerStore, decoded: dict[str, Any]
     ) -> None:
         world = node.world
-        row = source_row_from(decoded.get("row"))
+        rows = parse_source_rows(decoded.get("rows"))
         token = decoded.get("token")
         ack = encode_message({"type": "produce_ack", "token": token})
-        key = (row["partition"], row["offset"])
-        if key in store.log:
+        fresh = [
+            row for row in rows if (row["partition"], row["offset"]) not in store.log
+        ]
+        if not fresh:
             world.net.send("broker", "producer", ack)
             return
+        data = b"".join(store.produce_entry(row) for row in fresh)
         try:
-            await node.disk.append("/broker/journal", store.produce_entry(row))
+            await node.disk.append("/broker/journal", data)
             await node.disk.fsync("/broker/journal")
         except OSError as exc:
-            world.log(
-                "broker_write_failed",
-                partition=row["partition"],
-                offset=row["offset"],
-                error=str(exc),
-            )
+            world.log("broker_write_failed", rows=len(fresh), error=str(exc))
             return
-        store.produce(row)
-        world.log("broker_produce", partition=row["partition"], offset=row["offset"])
+        for row in fresh:
+            store.produce(row)
+        world.log("broker_produce", rows=len(fresh), total=len(store.log))
         world.net.send("broker", "producer", ack)
 
     def _broker_fetch(self, node: Node, store: BrokerStore, decoded: dict[str, Any]) -> None:

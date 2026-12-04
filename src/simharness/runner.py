@@ -8,6 +8,13 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol
 
+from simharness.faults import (
+    Fault,
+    default_catalog,
+    generate_plan,
+    inject_plan,
+    normalize_plan,
+)
 from simharness.guards import sim_guards
 from simharness.trace import canonical_json
 from simharness.verify import Invariant, Violation
@@ -74,10 +81,19 @@ def _execute(
     max_events: int = DEFAULT_MAX_EVENTS,
 ) -> tuple[World, RunResult]:
     _require_hash_seed()
-    plan_list = [dict(fault) for fault in plan] if plan is not None else []
     with sim_guards():
         world = World(seed)
         scenario.setup(world)
+        if plan is None:
+            faults = generate_plan(
+                seed,
+                default_catalog(tuple(world.nodes)),
+                duration_ns,
+            )
+        else:
+            faults = normalize_plan(plan)
+        plan_list = [fault.to_json() for fault in faults]
+        _spawn_injector(world, faults)
         stop_reason = world.loop.run(duration_ns, max_events)
         state = scenario.final_state(world)
         violations = _task_crash_violations(world)
@@ -94,6 +110,11 @@ def _execute(
             final_state_hash=final_state_hash,
         )
     return world, result
+
+
+def _spawn_injector(world: World, faults: list[Fault]) -> None:
+    if faults:
+        world.loop.spawn(inject_plan(world, faults), name="faults", node="")
 
 
 def run(
