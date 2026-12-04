@@ -27,4 +27,4 @@ jobs:
       - name: Lint
         run: python -m ruff check .
       - name: Type check
-        run: python -m mypy --strict src tests
+        run: python -m mypy --strict src tests examples

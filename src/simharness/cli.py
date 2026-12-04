@@ -254,9 +254,13 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
     save_plan(output, minimal)
+    rerun = run(scenario, args.seed, plan=[fault.to_json() for fault in minimal])
+    replay = _replay_command(args.scenario, args.bug, args.seed, output, rerun.trace_hash)
     sys.stdout.write(
-        f"shrink: {len(original.plan)} -> {len(minimal)} fault(s); wrote {output}\n"
+        f"shrink: {len(original.plan)} -> {len(minimal)} fault(s); "
+        f"trace_hash={rerun.trace_hash}\n"
     )
+    sys.stdout.write(f"replay: {replay}\n")
     return 0
 
 

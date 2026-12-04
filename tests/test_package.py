@@ -46,6 +46,13 @@ def test_pyproject_declares_console_script() -> None:
     assert data["project"]["requires-python"] == ">=3.11"
 
 
+def test_wheel_ships_the_library_and_the_reference_pipeline() -> None:
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    packages = data["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"]
+    assert packages == ["src/simharness", "examples/consumer_sink"]
+    assert data["build-system"]["build-backend"] == "hatchling.build"
+
+
 def test_determinism_contract_is_present() -> None:
     contract = (ROOT / "DETERMINISM.md").read_text(encoding="utf-8")
     for needle in ("random.Random", "PYTHONHASHSEED=0", "canonical JSON", "NondeterminismError"):

@@ -228,7 +228,11 @@ def test_shrink_writes_a_small_plan(
     assert code == 0
     plan = load_plan(path)
     assert len(plan) <= 4
-    assert "shrink:" in capsys.readouterr().out
+    captured = capsys.readouterr().out
+    assert "shrink:" in captured
+    assert "replay: simharness replay consumer_sink --bug commit_before_write" in captured
+    assert "trace_hash=" in captured
+    assert f"--plan {path.as_posix()} --expect-hash " in captured
 
 
 def test_shrink_without_a_failure_is_exit_one(
