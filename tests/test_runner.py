@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from simharness.guards import NondeterminismError
-from simharness.runner import _execute, run, run_many
+from simharness.runner import RunResult, _execute, run, run_many
 from simharness.trace import (
     DivergenceError,
     Event,
@@ -112,6 +112,39 @@ def test_task_crash_becomes_a_violation() -> None:
 def test_run_many_yields_sorted_seeds() -> None:
     results = list(run_many(ToyScenario(), [3, 1, 2], plan=[]))
     assert [result.seed for result in results] == [1, 2, 3]
+
+
+def test_run_result_json_roundtrip_preserves_violations() -> None:
+    result = run(BadInvariantScenario(), 0, plan=[])
+    restored = RunResult.from_json(result.to_json())
+    assert restored == result
+    assert restored.violations[0].evidence == {"state": "x"}
+
+
+def test_run_result_json_rejects_invalid_shapes() -> None:
+    payload: dict[str, Any] = {
+        "seed": 0,
+        "plan": [],
+        "trace_hash": "a" * 64,
+        "events": 0,
+        "stop_reason": "idle",
+        "violations": [],
+        "final_state_hash": "b" * 64,
+    }
+    with pytest.raises(ValueError, match="JSON object"):
+        RunResult.from_json([])
+    bad_seed = dict(payload)
+    bad_seed["seed"] = True
+    with pytest.raises(ValueError, match="seed"):
+        RunResult.from_json(bad_seed)
+    bad_plan = dict(payload)
+    bad_plan["plan"] = "nope"
+    with pytest.raises(ValueError, match="plan"):
+        RunResult.from_json(bad_plan)
+    bad_violation = dict(payload)
+    bad_violation["violations"] = [{"invariant": "", "message": "x", "evidence": {}}]
+    with pytest.raises(ValueError, match="invariant"):
+        RunResult.from_json(bad_violation)
 
 
 def test_run_generates_a_plan_when_none_is_given() -> None:

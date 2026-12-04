@@ -46,6 +46,80 @@ class RunResult:
     violations: list[Violation]
     final_state_hash: str
 
+    def to_json(self) -> dict[str, Any]:
+        """Return a stable JSON-compatible representation."""
+        return {
+            "seed": self.seed,
+            "plan": [dict(fault) for fault in self.plan],
+            "trace_hash": self.trace_hash,
+            "events": self.events,
+            "stop_reason": self.stop_reason,
+            "violations": [
+                {
+                    "invariant": violation.invariant,
+                    "message": violation.message,
+                    "evidence": violation.evidence,
+                }
+                for violation in self.violations
+            ],
+            "final_state_hash": self.final_state_hash,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> RunResult:
+        """Build a result from decoded ``results.jsonl`` data."""
+        if not isinstance(value, Mapping):
+            raise ValueError("RunResult must be a JSON object")
+        plan_value = value.get("plan", [])
+        if not isinstance(plan_value, list):
+            raise ValueError("RunResult plan must be a list")
+        plan: list[dict[str, Any]] = []
+        for item in plan_value:
+            if not isinstance(item, Mapping):
+                raise ValueError("RunResult plan entries must be objects")
+            plan.append(dict(item))
+        violations_value = value.get("violations", [])
+        if not isinstance(violations_value, list):
+            raise ValueError("RunResult violations must be a list")
+        violations: list[Violation] = []
+        for item in violations_value:
+            if not isinstance(item, Mapping):
+                raise ValueError("RunResult violations must be objects")
+            invariant = item.get("invariant")
+            message = item.get("message")
+            evidence = item.get("evidence", {})
+            if not isinstance(invariant, str) or not invariant:
+                raise ValueError("violation invariant must be a non-empty str")
+            if not isinstance(message, str):
+                raise ValueError("violation message must be a str")
+            if not isinstance(evidence, dict):
+                raise ValueError("violation evidence must be an object")
+            violations.append(Violation(invariant, message, dict(evidence)))
+        seed = value.get("seed")
+        events = value.get("events")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError("RunResult seed must be an int")
+        if isinstance(events, bool) or not isinstance(events, int) or events < 0:
+            raise ValueError("RunResult events must be a non-negative int")
+        trace_hash = value.get("trace_hash")
+        final_state_hash = value.get("final_state_hash")
+        stop_reason = value.get("stop_reason")
+        if not isinstance(trace_hash, str):
+            raise ValueError("RunResult trace_hash must be a str")
+        if not isinstance(final_state_hash, str):
+            raise ValueError("RunResult final_state_hash must be a str")
+        if not isinstance(stop_reason, str):
+            raise ValueError("RunResult stop_reason must be a str")
+        return cls(
+            seed=seed,
+            plan=plan,
+            trace_hash=trace_hash,
+            events=events,
+            stop_reason=stop_reason,
+            violations=violations,
+            final_state_hash=final_state_hash,
+        )
+
 
 def _require_hash_seed() -> None:
     if os.environ.get("PYTHONHASHSEED") != "0":

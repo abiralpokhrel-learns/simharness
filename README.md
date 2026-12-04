@@ -9,11 +9,12 @@ produces the same trace hash.
 
 ## Status
 
-Through **M5 (reference pipeline and verifier)**: the deterministic loop, guards and
-linter, simulated network/disk/nodes, trace replay and golden hashes, the seven built-in
-invariants, and the `consumer_sink` reference pipeline with its four variants exist. The
-fault injector, shrinker, reporting CLI, incident import, and packaging land in later
-milestones.
+Through **M8 (CLI and report)**: the deterministic loop, guards and linter, simulated
+network/disk/nodes, trace replay and golden hashes, the seven built-in invariants, the
+`consumer_sink` reference pipeline with its four variants, the ten-fault catalog and
+plan generator, the ddmin shrinker, the `run`/`replay`/`shrink`/`report`/`lint`
+commands, and the self-contained HTML report exist. Incident import and packaging land
+in M9 and M10.
 
 ## Install
 

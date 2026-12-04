@@ -3,11 +3,42 @@
 from __future__ import annotations
 
 import argparse
+import multiprocessing
+import os
+import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 
 from simharness import __version__
-from simharness.guards import LintError, lint_paths
+from simharness.faults import Fault, load_plan, save_plan
+from simharness.guards import LintError, NondeterminismError, lint_paths
+from simharness.report import RunManifest, generate_report, save_manifest
+from simharness.runner import RunResult, _execute, run
+from simharness.scenarios import resolve_scenario
+from simharness.shrink import ShrinkError, shrink
+from simharness.trace import DivergenceError, canonical_json
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return value
+
+
+def _seed_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be non-negative")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -18,11 +49,208 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    run_parser = subparsers.add_parser("run", help="run seeds and record results")
+    run_parser.add_argument("scenario", help="consumer_sink or module:Class")
+    run_parser.add_argument("--seeds", required=True, help="seed range, e.g. 0:1000")
+    run_parser.add_argument("--bug", help="bug variant for the scenario")
+    run_parser.add_argument("--jobs", type=_positive_int, default=1, help="worker processes")
+    run_parser.add_argument("--out", default="out", help="output directory")
+    run_parser.add_argument("--json", action="store_true", help="emit result JSON lines")
+
+    replay_parser = subparsers.add_parser("replay", help="replay one seed and verify it")
+    replay_parser.add_argument("scenario", help="consumer_sink or module:Class")
+    replay_parser.add_argument("--bug", help="bug variant for the scenario")
+    replay_parser.add_argument("--seed", type=_seed_int, required=True)
+    replay_parser.add_argument("--plan", help="saved fault plan")
+    replay_parser.add_argument("--expect-hash", help="expected final trace hash")
+    replay_parser.add_argument("--save-trace", help="write the trace as JSONL")
+
+    shrink_parser = subparsers.add_parser("shrink", help="shrink a failing fault plan")
+    shrink_parser.add_argument("scenario", help="consumer_sink or module:Class")
+    shrink_parser.add_argument("--bug", help="bug variant for the scenario")
+    shrink_parser.add_argument("--seed", type=_seed_int, required=True)
+    shrink_parser.add_argument("--invariant", help="target invariant (default: any)")
+    shrink_parser.add_argument("--out", default="plan.min.json", help="minimal plan path")
+
+    report_parser = subparsers.add_parser("report", help="build a static HTML report")
+    report_parser.add_argument("--in", dest="input_dir", required=True, help="run directory")
+    report_parser.add_argument("--out", default="report.html", help="HTML output path")
+
     lint_parser = subparsers.add_parser(
         "lint", help="flag nondeterministic calls that runtime guards cannot intercept"
     )
     lint_parser.add_argument("paths", nargs="+", metavar="PATH")
     return parser
+
+
+def _parse_seeds(text: str) -> list[int]:
+    parts = text.split(":")
+    try:
+        if len(parts) == 1:
+            seeds = [int(parts[0])]
+            if seeds[0] < 0:
+                raise ValueError
+            return seeds
+        if len(parts) not in (2, 3):
+            raise ValueError
+        start = int(parts[0])
+        stop = int(parts[1])
+        step = int(parts[2]) if len(parts) == 3 else 1
+        if start < 0 or stop < start or step <= 0:
+            raise ValueError
+        return list(range(start, stop, step))
+    except ValueError as exc:
+        raise ValueError(f"invalid --seeds {text!r}; expected start:stop[:step]") from exc
+
+
+def _run_seed(task: tuple[str, str | None, int]) -> RunResult:
+    scenario_spec, bug, seed = task
+    return run(resolve_scenario(scenario_spec, bug), seed)
+
+
+def _iter_results(
+    scenario_spec: str,
+    bug: str | None,
+    seeds: Sequence[int],
+    jobs: int,
+) -> Iterator[RunResult]:
+    if not seeds:
+        return
+    if jobs == 1:
+        scenario = resolve_scenario(scenario_spec, bug)
+        for seed in seeds:
+            yield run(scenario, seed)
+        return
+    tasks = [(scenario_spec, bug, seed) for seed in seeds]
+    chunksize = max(1, len(tasks) // (jobs * 4))
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=jobs, mp_context=context) as pool:
+        yield from pool.map(_run_seed, tasks, chunksize=chunksize)
+
+
+def _replay_command(
+    scenario_spec: str,
+    bug: str | None,
+    seed: int,
+    plan_path: Path,
+    trace_hash: str,
+) -> str:
+    parts = ["simharness", "replay", scenario_spec]
+    if bug is not None:
+        parts.extend(["--bug", bug])
+    parts.extend(
+        [
+            "--seed",
+            str(seed),
+            "--plan",
+            plan_path.as_posix(),
+            "--expect-hash",
+            trace_hash,
+        ]
+    )
+    return " ".join(parts)
+
+
+def _cmd_run(args: argparse.Namespace, command: str) -> int:
+    seeds = _parse_seeds(args.seeds)
+    resolve_scenario(args.scenario, args.bug)
+    output = Path(args.out)
+    plans_dir = output / "plans"
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    save_manifest(
+        output,
+        RunManifest(
+            scenario=args.scenario,
+            bug=args.bug,
+            seeds=args.seeds,
+            command=command,
+        ),
+    )
+    results_path = output / "results.jsonl"
+    failing = 0
+    total = 0
+    with results_path.open("w", encoding="utf-8") as results_file:
+        for result in _iter_results(args.scenario, args.bug, seeds, args.jobs):
+            total += 1
+            payload = result.to_json()
+            results_file.write(canonical_json(payload) + "\n")
+            if args.json:
+                sys.stdout.write(canonical_json(payload) + "\n")
+            if result.violations:
+                failing += 1
+                plan_path = plans_dir / f"{result.seed}.json"
+                save_plan(plan_path, [Fault.from_json(item) for item in result.plan])
+                replay = _replay_command(
+                    args.scenario,
+                    args.bug,
+                    result.seed,
+                    plan_path,
+                    result.trace_hash,
+                )
+                stream = sys.stderr if args.json else sys.stdout
+                stream.write(f"seed {result.seed}: {len(result.violations)} violation(s)\n")
+                stream.write(f"replay: {replay}\n")
+    if not args.json:
+        sys.stdout.write(f"run: {total} seed(s), {failing} failing\n")
+    return 1 if failing else 0
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    scenario = resolve_scenario(args.scenario, args.bug)
+    plan = None if args.plan is None else [fault.to_json() for fault in load_plan(args.plan)]
+    world, result = _execute(scenario, args.seed, plan)
+    if args.save_trace:
+        trace_path = Path(args.save_trace)
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        trace_path.write_text(world.trace.to_jsonl(), encoding="utf-8")
+    if args.expect_hash is not None and result.trace_hash != args.expect_hash:
+        raise DivergenceError(
+            len(world.trace.events),
+            None,
+            None,
+            expected_hash=args.expect_hash,
+            actual_hash=result.trace_hash,
+        )
+    sys.stdout.write(
+        f"seed {result.seed}: trace_hash={result.trace_hash} "
+        f"events={result.events} violations={len(result.violations)}\n"
+    )
+    return 1 if result.violations else 0
+
+
+def _cmd_shrink(args: argparse.Namespace) -> int:
+    scenario = resolve_scenario(args.scenario, args.bug)
+    original = run(scenario, args.seed)
+    if args.invariant is None:
+        if not original.violations:
+            sys.stderr.write(f"simharness: seed {args.seed} has no violations to shrink\n")
+            return 1
+    elif not any(
+        violation.invariant == args.invariant for violation in original.violations
+    ):
+        sys.stderr.write(
+            f"simharness: seed {args.seed} does not violate {args.invariant!r}\n"
+        )
+        return 1
+    try:
+        minimal = shrink(scenario, args.seed, original.plan, args.invariant)
+    except ShrinkError as exc:
+        sys.stderr.write(f"simharness: {exc}\n")
+        return 1
+    output = Path(args.out)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    save_plan(output, minimal)
+    sys.stdout.write(
+        f"shrink: {len(original.plan)} -> {len(minimal)} fault(s); wrote {output}\n"
+    )
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace, command: str) -> int:
+    path = generate_report(args.input_dir, args.out, command=command)
+    sys.stdout.write(f"report: {path}\n")
+    return 0
 
 
 def _run_lint(paths: Sequence[str]) -> int:
@@ -39,13 +267,49 @@ def _run_lint(paths: Sequence[str]) -> int:
     return 1 if findings else 0
 
 
+def _reexec_with_hash_seed(argv: Sequence[str]) -> int | None:
+    if os.environ.get("PYTHONHASHSEED") == "0":
+        return None
+    env = dict(os.environ)
+    env["PYTHONHASHSEED"] = "0"
+    return subprocess.call(
+        [sys.executable, "-m", "simharness.cli", *argv],
+        env=env,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the CLI."""
+    """Run the CLI and return its process exit code."""
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    reexec = _reexec_with_hash_seed(args_list)
+    if reexec is not None:
+        return reexec
     parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.command == "lint":
-        return _run_lint(list(args.paths))
-    parser.print_help()
+    args = parser.parse_args(args_list)
+    if args.command is None:
+        parser.print_help()
+        return 2
+    command = "simharness " + " ".join(args_list)
+    try:
+        if args.command == "run":
+            return _cmd_run(args, command)
+        if args.command == "replay":
+            return _cmd_replay(args)
+        if args.command == "shrink":
+            return _cmd_shrink(args)
+        if args.command == "report":
+            return _cmd_report(args, command)
+        if args.command == "lint":
+            return _run_lint(list(args.paths))
+    except NondeterminismError as exc:
+        sys.stderr.write(f"simharness: nondeterminism: {exc}\n")
+        return 4
+    except DivergenceError as exc:
+        sys.stderr.write(f"simharness: replay divergence: {exc}\n")
+        return 3
+    except (ValueError, TypeError, OSError, ImportError) as exc:
+        sys.stderr.write(f"simharness: {exc}\n")
+        return 2
     return 2
 
 
