@@ -6,6 +6,8 @@ import json
 from hashlib import sha256
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from simharness.trace import (
     GENESIS_HASH,
@@ -32,6 +34,22 @@ def make_event(
 def test_canonical_json_is_sorted_compact_and_ascii() -> None:
     assert canonical_json({"b": 1, "a": [2, 3]}) == '{"a":[2,3],"b":1}'
     assert canonical_json({"x": "\u00e9"}) == '{"x":"\\u00e9"}'
+
+
+JSON_SCALARS = st.none() | st.booleans() | st.integers() | st.text()
+JSON_VALUES = st.recursive(
+    JSON_SCALARS,
+    lambda children: st.lists(children) | st.dictionaries(st.text(), children),
+    max_leaves=20,
+)
+
+
+@given(JSON_VALUES)
+@settings(max_examples=50, derandomize=True, deadline=None)
+def test_canonical_json_roundtrips_and_is_stable(value: object) -> None:
+    first = canonical_json(value)
+    assert json.loads(first) == value
+    assert canonical_json(json.loads(first)) == first
 
 
 def test_hash_chain_matches_definition() -> None:
