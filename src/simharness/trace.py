@@ -11,7 +11,11 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from simharness.runner import RunResult, Scenario
 
 GENESIS_HASH = sha256(b"simharness-trace-v1").digest()
 
@@ -111,15 +115,32 @@ def extend_hash(previous: bytes, event: Event) -> bytes:
 
 
 class DivergenceError(AssertionError):
-    """Raised when a replay does not reproduce the expected trace."""
+    """Raised when a replay does not reproduce the expected trace or hash."""
 
-    def __init__(self, index: int, expected: Event | None, actual: Event | None) -> None:
+    def __init__(
+        self,
+        index: int,
+        expected: Event | None,
+        actual: Event | None,
+        *,
+        expected_hash: str | None = None,
+        actual_hash: str | None = None,
+    ) -> None:
         self.index = index
         self.expected = expected
         self.actual = actual
-        super().__init__(
-            f"trace divergence at event {index}: expected={expected!r} actual={actual!r}"
-        )
+        self.expected_hash = expected_hash
+        self.actual_hash = actual_hash
+        if expected_hash is not None or actual_hash is not None:
+            message = (
+                f"trace hash mismatch after {index} events: "
+                f"expected={expected_hash} actual={actual_hash}"
+            )
+        else:
+            message = (
+                f"trace divergence at event {index}: expected={expected!r} actual={actual!r}"
+            )
+        super().__init__(message)
 
 
 def compare_events(expected: Sequence[Event], actual: Sequence[Event]) -> None:
@@ -186,3 +207,66 @@ class Trace:
         if not lines:
             return ""
         return "\n".join(lines) + "\n"
+
+
+def events_from_jsonl(text: str) -> list[Event]:
+    """Parse a saved JSONL trace, validating sequence numbers and running hashes."""
+    events: list[Event] = []
+    running = GENESIS_HASH
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            decoded = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON on line {line_number}: {exc.msg}") from exc
+        if not isinstance(decoded, dict):
+            raise TypeError(f"line {line_number} is not a JSON object")
+        try:
+            event = Event.from_json(decoded)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid event on line {line_number}: {exc}") from exc
+        if event.seq != len(events):
+            raise ValueError(
+                f"event sequence mismatch on line {line_number}: "
+                f"expected {len(events)}, got {event.seq}"
+            )
+        running = extend_hash(running, event)
+        saved_hash = decoded.get("hash")
+        if saved_hash is not None and saved_hash != running.hex():
+            raise ValueError(f"hash chain mismatch on line {line_number}")
+        events.append(event)
+    return events
+
+
+def load_trace_jsonl(path: str | Path) -> list[Event]:
+    """Read and validate a saved JSONL trace from disk."""
+    return events_from_jsonl(Path(path).read_text(encoding="utf-8"))
+
+
+def replay(
+    scenario: Scenario,
+    seed: int,
+    plan: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    expect_hash: str | None = None,
+    expect_trace: Sequence[Event] | Trace | None = None,
+) -> RunResult:
+    """Rerun a scenario and prove it reproduces the expected trace or hash."""
+    from simharness.runner import _execute
+
+    world, result = _execute(scenario, seed, plan)
+    if expect_trace is not None:
+        expected = (
+            list(expect_trace.events) if isinstance(expect_trace, Trace) else list(expect_trace)
+        )
+        compare_events(expected, world.trace.events)
+    if expect_hash is not None and result.trace_hash != expect_hash:
+        raise DivergenceError(
+            len(world.trace.events),
+            None,
+            None,
+            expected_hash=expect_hash,
+            actual_hash=result.trace_hash,
+        )
+    return result
