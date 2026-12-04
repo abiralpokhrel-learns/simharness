@@ -210,6 +210,19 @@ def test_queue_preserves_fifo_order() -> None:
     assert queue.empty()
 
 
+def test_queue_try_get_is_non_blocking() -> None:
+    loop = SimLoop(5)
+    queue: Queue[str] = Queue(loop)
+    assert queue.try_get() is None
+
+    queue.put("a")
+    queue.put("b")
+    assert queue.try_get() == "a"
+    assert queue.try_get() == "b"
+    assert queue.try_get() is None
+    assert queue.empty()
+
+
 def test_event_set_before_wait_does_not_block() -> None:
     loop = SimLoop(6)
     event = Event(loop)

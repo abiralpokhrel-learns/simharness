@@ -9,8 +9,11 @@ produces the same trace hash.
 
 ## Status
 
-Milestone **M0 (skeleton)** is in place. The runtime, fault injector, verifier, shrinker,
-reference pipeline, and CLI subcommands land in later milestones.
+Through **M5 (reference pipeline and verifier)**: the deterministic loop, guards and
+linter, simulated network/disk/nodes, trace replay and golden hashes, the seven built-in
+invariants, and the `consumer_sink` reference pipeline with its four variants exist. The
+fault injector, shrinker, reporting CLI, incident import, and packaging land in later
+milestones.
 
 ## Install
 
@@ -25,7 +28,7 @@ Runtime dependencies are the Python standard library only (Python 3.11+).
 ```console
 python -m pytest
 python -m ruff check .
-python -m mypy --strict src tests
+python -m mypy --strict src tests examples
 ```
 
 CI runs the same checks on Ubuntu, macOS, and Windows with Python 3.11 and 3.12.

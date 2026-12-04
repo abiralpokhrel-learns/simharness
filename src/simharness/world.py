@@ -49,6 +49,11 @@ class Node:
         self.clock_skew_ns = 0
         self.volatile: dict[str, Any] = {}
 
+    @property
+    def world(self) -> World:
+        """The world that owns this node."""
+        return self._world
+
     def now(self) -> int:
         """The node's view of virtual time, including any clock skew."""
         return self._world.loop.now_ns + self.clock_skew_ns

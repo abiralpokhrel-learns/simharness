@@ -264,6 +264,12 @@ class Queue(Generic[T]):
                         self._getters.remove(waiter)
         return self._items.popleft()
 
+    def try_get(self) -> T | None:
+        """Remove the oldest item without blocking, or return None when empty."""
+        if not self._items:
+            return None
+        return self._items.popleft()
+
 
 class SimLoop:
     """Deterministic event loop with a virtual clock."""

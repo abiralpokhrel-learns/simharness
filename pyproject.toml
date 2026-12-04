@@ -31,29 +31,29 @@ dev = [
 simharness = "simharness.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/simharness"]
+packages = ["src/simharness", "examples/consumer_sink"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "examples"]
 addopts = "-ra"
 
 [tool.mypy]
 python_version = "3.11"
 strict = true
-files = ["src", "tests"]
-mypy_path = "src"
+files = ["src", "tests", "examples"]
+mypy_path = ["src", "examples"]
 warn_unreachable = true
 pretty = true
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-src = ["src", "tests"]
+src = ["src", "tests", "examples"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "RUF"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["simharness"]
+known-first-party = ["simharness", "consumer_sink"]

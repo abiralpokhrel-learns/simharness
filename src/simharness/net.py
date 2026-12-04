@@ -132,6 +132,10 @@ class SimNet:
         """Wait for the next message addressed to a node."""
         return await self._inbox(node).get()
 
+    def try_recv(self, node: str) -> Message | None:
+        """Take the next queued message without blocking, or return None."""
+        return self._inbox(node).try_get()
+
     def partition(self, group_a: Sequence[str], group_b: Sequence[str]) -> None:
         """Block deliveries between the two groups until healed."""
         set_a = frozenset(group_a)

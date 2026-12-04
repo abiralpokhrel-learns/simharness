@@ -34,6 +34,24 @@ def test_jitter_reorders_messages() -> None:
     assert order != list(range(10))
 
 
+def test_try_recv_returns_queued_messages_without_blocking() -> None:
+    loop = SimLoop(1)
+    net = SimNet(loop, lat_min_ns=1_000, lat_max_ns=1_000)
+    seen: list[Message | None] = []
+
+    async def main() -> None:
+        net.send("a", "b", b"queued")
+        await loop.sleep(10_000)
+        seen.append(net.try_recv("b"))
+        seen.append(net.try_recv("b"))
+
+    loop.spawn(main(), name="main", node="a")
+    assert loop.run(until_ns=100_000, max_events=1_000) == "idle"
+    assert seen[0] is not None
+    assert seen[0].payload == b"queued"
+    assert seen[1] is None
+
+
 def test_message_identity_and_payload() -> None:
     loop = SimLoop(1)
     net = SimNet(loop, lat_min_ns=1_000, lat_max_ns=2_000)
