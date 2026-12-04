@@ -18,7 +18,7 @@ from taped_consumer.program import (
     encode_batch,
 )
 
-ROWS = 40
+ROWS = 60
 BATCH_SIZE = 10
 DELIVERY_SPACING_NS = 1_000_000
 
@@ -98,7 +98,7 @@ def test_crash_between_commit_and_write_breaks_commit_before_write(tmp_path: Pat
 
 def test_crash_after_commit_breaks_no_fsync_sink(tmp_path: Path) -> None:
     tape = make_tape(tmp_path)
-    plan = [{"at_ns": 5_000_000, "kind": "kill_node", "args": {"node": "consumer"}}]
+    plan = [{"at_ns": 10_000_000, "kind": "kill_node", "args": {"node": "consumer"}}]
     assert replay(tape, "correct", plan).violations == []
     violations = replay(tape, "no_fsync_sink", plan).violations
     assert "no_loss" in {violation.invariant for violation in violations}

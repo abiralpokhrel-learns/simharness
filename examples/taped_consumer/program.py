@@ -104,16 +104,21 @@ class TapedConsumerProjector:
     """Project source rows, sink rows and commits for the standard invariants."""
 
     def __call__(self, tape: Tape, io: TapeIO, world: World) -> dict[str, Any]:
-        source: dict[tuple[int, int], dict[str, Any]] = {}
+        source: list[dict[str, Any]] = []
+        seen: set[tuple[int, int]] = set()
         for delivery in tape.deliveries:
             for row in decode_batch(delivery.payload):
-                source[(row["partition"], row["offset"])] = dict(row)
+                key = (row["partition"], row["offset"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                source.append(dict(row))
         node = world.nodes[io.node.name]
         data = node.disk.snapshot().get(JOURNAL_PATH, b"")
         store = SinkStore()
         store.load(data)
         return {
-            "source": [source[key] for key in sorted(source)],
+            "source": source,
             "sink": [dict(row) for row in store.rows],
             "commits": io.commits(),
         }
