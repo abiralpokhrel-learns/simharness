@@ -36,6 +36,10 @@ The projector reconstructs `source`, `sink` and `commits` state so the standard
 simharness record --out tape.jsonl --rows 200 --batch-size 10 --jitter-ms 2
 simharness run taped_consumer --tape tape.jsonl --seeds 0:200 --out out
 simharness run taped_consumer --tape tape.jsonl --bug no_fsync_sink --seeds 0:20 --out out-buggy
+
+# Prove the tape is complete and the program survives a kill.
+simharness differential --tape tape.jsonl --perturb-ms 5
+simharness restart-check --tape tape.jsonl --kill-at 40
 ```
 
 ```python
