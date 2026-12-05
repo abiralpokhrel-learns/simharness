@@ -11,6 +11,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from simharness.checkpoints import (
+    atomic_write_bytes,
+    checkpoint_directory,
+    checkpoint_file,
+    read_checkpoint,
+)
 from simharness.ports import ConsumerIO, Delivery, PipelineProgram
 from simharness.tape import Tape, TapeWriter
 
@@ -18,10 +24,26 @@ from simharness.tape import Tape, TapeWriter
 class RecordingIO:
     """A ``ConsumerIO`` proxy that records every delivery it returns."""
 
-    def __init__(self, inner: ConsumerIO, writer: TapeWriter) -> None:
+    def __init__(
+        self,
+        inner: ConsumerIO,
+        writer: TapeWriter,
+        *,
+        checkpoint_dir: str | Path | None = None,
+    ) -> None:
         self._inner = inner
         self._writer = writer
         self._start_ns = inner.now_ns()
+        self._checkpoint_dir = (
+            checkpoint_directory(writer.path)
+            if checkpoint_dir is None
+            else Path(checkpoint_dir)
+        )
+
+    @property
+    def checkpoint_dir(self) -> Path:
+        """Directory that holds this recording's durable checkpoints."""
+        return self._checkpoint_dir
 
     def now_ns(self) -> int:
         return self._inner.now_ns()
@@ -49,6 +71,12 @@ class RecordingIO:
 
     async def fsync(self, path: str) -> None:
         await self._inner.fsync(path)
+
+    async def checkpoint(self, key: str, value: bytes) -> None:
+        atomic_write_bytes(checkpoint_file(self._checkpoint_dir, key), value)
+
+    async def restore(self, key: str) -> bytes | None:
+        return read_checkpoint(checkpoint_file(self._checkpoint_dir, key))
 
 
 async def record_program(

@@ -70,6 +70,14 @@ class ConsumerIO(Protocol):
         """Make a sink file's pending writes durable."""
         ...
 
+    async def checkpoint(self, key: str, value: bytes) -> None:
+        """Durably store one key/value checkpoint that survives a restart."""
+        ...
+
+    async def restore(self, key: str) -> bytes | None:
+        """Return a checkpoint's bytes, or ``None`` when it was never written."""
+        ...
+
 
 class PipelineProgram(Protocol):
     """A pipeline that can run against any :class:`ConsumerIO`."""

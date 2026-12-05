@@ -24,15 +24,20 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from types import TracebackType
-from typing import Any, TypeGuard
+from typing import TYPE_CHECKING, Any, TextIO, TypeGuard
 
 from simharness.trace import canonical_json
+
+if TYPE_CHECKING:
+    from simharness.segments import SegmentWriter
 
 TAPE_FORMAT = "simharness-tape-v1"
 TAPE_VERSION = 1
 TAPE_FORMAT_V2 = "simharness-tape-v2"
 TAPE_VERSION_V2 = 2
 TAPE_GENESIS = sha256(b"simharness-tape-v1").digest()
+DEFAULT_SEGMENT_RECORDS = 10_000
+DEFAULT_SEGMENT_BYTES = 64 * 1024 * 1024
 _HEX_LENGTH = 64
 
 
@@ -130,8 +135,13 @@ class Tape:
 
     @classmethod
     def load(cls, path: str | Path) -> Tape:
-        """Read and fully validate a tape file."""
-        text = Path(path).read_text(encoding="utf-8")
+        """Read and fully validate a single-file or segmented tape."""
+        target = Path(path)
+        if target.is_dir():
+            from simharness.segments import load_segmented
+
+            return load_segmented(target)
+        text = target.read_text(encoding="utf-8")
         lines = text.splitlines()
         if not lines:
             raise TapeError("tape is empty")
@@ -355,6 +365,11 @@ class TapeWriter:
     Pass ``stream`` for a v1 delivery tape, or ``stream=None`` for a v2 event
     tape. The file stays invalid until :meth:`close` writes the end record; an
     aborted recording has no end marker and fails validation.
+
+    By default a small tape is written as one JSONL file and a tape that grows
+    past 10,000 records or 64 MB of payload is converted to a segmented tape
+    directory.  ``segment=True`` forces the segmented form and ``segment=False``
+    keeps the single-file form regardless of size.
     """
 
     def __init__(
@@ -367,6 +382,11 @@ class TapeWriter:
         meta: dict[str, Any] | None = None,
         config: dict[str, Any] | None = None,
         nondeterminism: Sequence[str] = (),
+        segment: bool | None = None,
+        max_segment_records: int = DEFAULT_SEGMENT_RECORDS,
+        max_segment_bytes: int = DEFAULT_SEGMENT_BYTES,
+        compression: str = "auto",
+        dedup: bool = True,
     ) -> None:
         if not isinstance(program, str) or not program:
             raise ValueError("program must be a non-empty str")
@@ -377,6 +397,24 @@ class TapeWriter:
                 raise ValueError("stream must be a non-empty str or None")
             if config is not None or nondeterminism:
                 raise ValueError("config and nondeterminism require stream=None")
+        if not isinstance(segment, bool | None):
+            raise ValueError("segment must be True, False or None")
+        if (
+            isinstance(max_segment_records, bool)
+            or not isinstance(max_segment_records, int)
+            or max_segment_records <= 0
+        ):
+            raise ValueError("max_segment_records must be a positive int")
+        if (
+            isinstance(max_segment_bytes, bool)
+            or not isinstance(max_segment_bytes, int)
+            or max_segment_bytes <= 0
+        ):
+            raise ValueError("max_segment_bytes must be a positive int")
+        if compression not in {"auto", "zstd", "zlib", "none"}:
+            raise ValueError("compression must be auto, zstd, zlib or none")
+        if not isinstance(dedup, bool):
+            raise ValueError("dedup must be a bool")
         self.program = program
         self.projector = projector
         self.stream = stream
@@ -386,32 +424,51 @@ class TapeWriter:
             raise ValueError("nondeterminism must be a sequence of strings")
         self.nondeterminism = _check_nondeterminism(list(nondeterminism))
         self._path = Path(path)
-        self._file = self._path.open("w", encoding="utf-8", newline="\n")
-        event_mode = stream is None
+        self._event_mode = stream is None
         header: dict[str, Any] = {
             "type": "header",
-            "format": TAPE_FORMAT_V2 if event_mode else TAPE_FORMAT,
-            "version": TAPE_VERSION_V2 if event_mode else TAPE_VERSION,
+            "format": TAPE_FORMAT_V2 if self._event_mode else TAPE_FORMAT,
+            "version": TAPE_VERSION_V2 if self._event_mode else TAPE_VERSION,
             "program": program,
             "projector": projector,
         }
-        if event_mode:
+        if self._event_mode:
             header["meta"] = self.meta
             header["config"] = self.config
             header["nondeterminism"] = list(self.nondeterminism)
         else:
             header["stream"] = stream
             header["meta"] = self.meta
+        self._header = header
         self._hash = _hash_record(TAPE_GENESIS, header)
-        header["hash"] = self._hash.hex()
-        self._write_line(header)
-        self._event_mode = event_mode
+        self._header_hash = self._hash.hex()
+        self._segment_mode = segment
+        self._max_segment_records = max_segment_records
+        self._max_segment_bytes = max_segment_bytes
+        self._compression = compression
+        self._dedup = dedup
+        self._segmented: SegmentWriter | None = None
+        self._file: TextIO | None = None
+        self._records = 0
+        self._payload_bytes = 0
+        if segment is True:
+            self._start_segmented()
+        else:
+            self._file = self._path.open("w", encoding="utf-8", newline="\n")
+            header_with_hash = dict(header)
+            header_with_hash["hash"] = self._hash.hex()
+            self._write_line(header_with_hash)
         self._seq = 0
         self._last_t = 0
         self._closed = False
 
     def __enter__(self) -> TapeWriter:
         return self
+
+    @property
+    def path(self) -> Path:
+        """The tape path this writer is streaming to (file or directory)."""
+        return self._path
 
     def __exit__(
         self,
@@ -442,7 +499,7 @@ class TapeWriter:
         }
         self._hash = _hash_record(self._hash, record)
         record["hash"] = self._hash.hex()
-        self._write_line(record)
+        self._emit(record, len(payload))
         delivery = TapeDelivery(
             seq=self._seq,
             t_ns=self._last_t,
@@ -468,7 +525,7 @@ class TapeWriter:
         }
         self._hash = _hash_record(self._hash, record)
         record["hash"] = self._hash.hex()
-        self._write_line(record)
+        self._emit(record, _event_payload_bytes(checked))
         event = TapeEvent(seq=self._seq, t_ns=self._last_t, op=op, data=checked)
         self._seq += 1
         return event
@@ -483,10 +540,20 @@ class TapeWriter:
             "duration_ns": self._last_t,
             "hash": self._hash.hex(),
         }
-        self._write_line(end)
-        self._file.flush()
-        os.fsync(self._file.fileno())
-        self._file.close()
+        if self._segmented is not None:
+            self._segmented.add_end(end)
+            self._segmented.finish(
+                records=self._records,
+                duration_ns=self._last_t,
+                tape_hash=self._hash.hex(),
+            )
+        else:
+            assert self._file is not None
+            self._write_line(end)
+            self._file.flush()
+            os.fsync(self._file.fileno())
+            self._file.close()
+            self._file = None
         self._closed = True
         return self._hash.hex()
 
@@ -494,8 +561,13 @@ class TapeWriter:
         """Close a partial tape without an end record so it cannot validate."""
         if self._closed:
             return
-        self._file.flush()
-        self._file.close()
+        if self._segmented is not None:
+            self._segmented.abort()
+            self._segmented = None
+        elif self._file is not None:
+            self._file.flush()
+            self._file.close()
+            self._file = None
         self._closed = True
 
     def _check_time(self, t_ns: int) -> int:
@@ -508,6 +580,76 @@ class TapeWriter:
         self._last_t = t_ns
         return t_ns
 
+    def _emit(self, record: dict[str, Any], payload_bytes: int) -> None:
+        if self._segmented is not None:
+            self._segmented.add(record, payload_bytes)
+        else:
+            assert self._file is not None
+            self._write_line(record)
+        self._records += 1
+        self._payload_bytes += payload_bytes
+        if (
+            self._segmented is None
+            and self._segment_mode is not False
+            and (
+                self._records > self._max_segment_records
+                or self._payload_bytes > self._max_segment_bytes
+            )
+        ):
+            self._switch_to_segmented()
+
+    def _switch_to_segmented(self) -> None:
+        assert self._file is not None
+        self._file.flush()
+        self._file.close()
+        self._file = None
+        text = self._path.read_text(encoding="utf-8")
+        backup = self._path.with_name(f".{self._path.name}.pre-segment")
+        os.replace(self._path, backup)
+        self._start_segmented()
+        assert self._segmented is not None
+        for line_number, line in enumerate(text.splitlines()[1:], start=2):
+            if not line.strip():
+                raise TapeError("tape has a blank line")
+            record = _decode_object(line, line_number)
+            self._segmented.add(record, _record_payload_bytes(record, self._event_mode))
+        # A failed conversion leaves this backup next to the partial directory.
+        backup.unlink(missing_ok=True)
+
+    def _start_segmented(self) -> None:
+        from simharness.segments import SegmentWriter
+
+        self._segmented = SegmentWriter(
+            self._path,
+            header=self._header,
+            header_hash=self._header_hash,
+            tape_version=TAPE_VERSION_V2 if self._event_mode else TAPE_VERSION,
+            max_records=self._max_segment_records,
+            max_bytes=self._max_segment_bytes,
+            compression=self._compression,
+            dedup=self._dedup,
+        )
+
     def _write_line(self, record: dict[str, Any]) -> None:
+        assert self._file is not None
         self._file.write(canonical_json(record) + "\n")
         self._file.flush()
+
+
+def _event_payload_bytes(data: dict[str, Any]) -> int:
+    return len(canonical_json(data).encode("ascii"))
+
+
+def _record_payload_bytes(record: dict[str, Any], event_mode: bool) -> int:
+    if event_mode:
+        data = record.get("data")
+        if isinstance(data, dict):
+            return _event_payload_bytes(data)
+        return 0
+    payload = record.get("payload")
+    if not isinstance(payload, str):
+        return 0
+    try:
+        return len(base64.b64decode(payload.encode("ascii"), validate=True))
+    except (binascii.Error, UnicodeEncodeError):
+        return 0
