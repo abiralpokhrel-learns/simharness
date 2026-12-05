@@ -9,10 +9,11 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/github/actions/workflow/status/abiralpokhrel-learns/simharness/ci.yml?style=flat-square&labelColor=0b1220&label=CI" alt="CI status">
   <img src="https://img.shields.io/badge/python-3.11%2B-22d3ee?style=flat-square&labelColor=0b1220" alt="Python 3.11+">
-  <img src="https://img.shields.io/badge/tests-371%20passing-22d3ee?style=flat-square&labelColor=0b1220" alt="371 tests passing">
   <img src="https://img.shields.io/badge/runtime%20deps-none-f59e0b?style=flat-square&labelColor=0b1220" alt="Zero runtime dependencies">
   <img src="https://img.shields.io/badge/version-0.1.0-f59e0b?style=flat-square&labelColor=0b1220" alt="Version 0.1.0">
+  <img src="https://img.shields.io/github/license/abiralpokhrel-learns/simharness?style=flat-square&labelColor=0b1220" alt="MIT License">
 </p>
 
 **Deterministic simulation harness for data pipelines.** Reproduce a pipeline failure from
@@ -57,6 +58,7 @@ the deterministic runtime. The bad day becomes a test that can never flake.
 - [Development](#development)
 - [Scope and limitations](#scope-and-limitations)
 - [Status](#status)
+- [License](#license)
 - [Changelog](CHANGELOG.md)
 
 ## Why simharness
@@ -164,7 +166,7 @@ Run one known-failing seed of the reference pipeline:
 ```console
 $ simharness run consumer_sink --bug commit_before_write --seeds 64:65 --out out
 seed 64: 99 violation(s)
-replay: simharness replay consumer_sink --bug commit_before_write --seed 64 --plan out/plans/64.json --expect-hash <trace-hash>
+replay: simharness replay consumer_sink --bug commit_before_write --seed 64 --plan out/plans/64.json --expect-hash 5ca999b52092668d6b845a8234f04f3ad7e1527584d29bfdf5d2c6e919cd55e5
 run: 1 seed(s), 1 failing
 ```
 
@@ -176,15 +178,15 @@ Shrink that plan to the faults that actually matter:
 
 ```console
 $ simharness shrink consumer_sink --bug commit_before_write --seed 64 --out plan.min.json
-shrink: 7 -> 1 fault(s); trace_hash=<trace-hash>
-replay: simharness replay consumer_sink --bug commit_before_write --seed 64 --plan plan.min.json --expect-hash <trace-hash>
+shrink: 7 -> 1 fault(s); trace_hash=1717d12f743fac207bc7bdccc619366a095b4dd8496fa0c5fa72e0543e3a5236
+replay: simharness replay consumer_sink --bug commit_before_write --seed 64 --plan plan.min.json --expect-hash 1717d12f743fac207bc7bdccc619366a095b4dd8496fa0c5fa72e0543e3a5236
 ```
 
 Replay the minimal plan. The hash must match the one printed by `shrink`:
 
 ```console
-$ simharness replay consumer_sink --bug commit_before_write --seed 64 --plan plan.min.json --expect-hash <trace-hash>
-seed 64: trace_hash=<trace-hash> events=1009 violations=38
+$ simharness replay consumer_sink --bug commit_before_write --seed 64 --plan plan.min.json --expect-hash 1717d12f743fac207bc7bdccc619366a095b4dd8496fa0c5fa72e0543e3a5236
+seed 64: trace_hash=1717d12f743fac207bc7bdccc619366a095b4dd8496fa0c5fa72e0543e3a5236 events=1009 violations=38
 ```
 
 The exit code is again `1` (the expected failure still reproduces). A hash mismatch would
@@ -204,9 +206,9 @@ simharness run consumer_sink --bug commit_before_write --seeds 0:200 --out out-b
 simharness run consumer_sink --seeds 0:200 --out out-correct
 ```
 
-> Exact violation counts and hashes depend on the default fault weights in the current
-> version. Replays always print the authoritative values; treat the numbers above as
-> illustrative.
+> The hashes and counts above are from v0.1.0, so the commands can be run verbatim in
+> order. In later versions the exact values may change with the fault weights — whatever
+> `run` and `shrink` print is always authoritative.
 
 ## Record and replay
 
@@ -234,7 +236,9 @@ simharness replay taped_consumer --tape tape.jsonl --bug no_fsync_sink \
 simharness differential --tape tape.jsonl --perturb-ms 5
 
 # Prove the program survives a kill: restart mid-tape, final state must converge.
-simharness restart-check --tape tape.jsonl --kill-at 40
+# (The tape above has 20 deliveries, so pick a kill point inside it.)
+simharness restart-check --tape tape.jsonl --kill-at 10
+# restart-check: restartable at delivery 10 (seed 0)
 ```
 
 Faults apply at the port boundary: drops become at-least-once retries, duplicates deliver
@@ -332,6 +336,7 @@ simharness shrink <scenario> --seed N [--bug NAME] [--tape FILE] [--invariant NA
 simharness record --out tape.jsonl [--rows N] [--batch-size N] [--jitter-ms N] [--bug NAME]
 simharness kafka-record --brokers HOST:PORT --topic NAME [--group NAME] [--out FILE]
                    [--max-polls N] [--timeout-ms N] [--commit-every N] [--from-beginning]
+                   [--option KEY=VALUE]
 simharness tape-verify FILE
 simharness differential --tape FILE --perturb-ms N [--seed N]
 simharness restart-check --tape FILE --kill-at N [--seed N]
@@ -440,6 +445,9 @@ simharness tape-verify kafka-tape.jsonl
 simharness tape-verify postgres-tape.jsonl
 ```
 
+`tape-verify` is for v2 Kafka/Postgres interaction tapes. V1 delivery tapes are validated
+(hash chain recomputed) whenever they are loaded for replay.
+
 ### `differential`
 
 Replay the recorded program against itself with every delivery time shifted (and seeded
@@ -462,7 +470,7 @@ and compare the final state with the uninterrupted run:
 
 ```console
 simharness restart-check --tape tape.jsonl --kill-at 40
-# restartable at delivery 40 (seed 0)
+# restart-check: restartable at delivery 40 (seed 0)
 ```
 
 ### `tape gc`
@@ -475,6 +483,8 @@ deleted.
 simharness tape gc tapes/orders --keep incidents/2026-12-01.json --dry-run
 simharness tape gc tapes/orders --keep incidents/2026-12-01.json
 ```
+
+(`simharness tape-gc` is accepted as an equivalent spelling of `tape gc`.)
 
 ### `report`
 
@@ -799,8 +809,10 @@ The suite covers the 1000-seed acceptance run for every variant, ten reruns of e
 failure, golden trace hashes for ten seeds, subprocess determinism (100 fresh processes,
 one hash), shrink 1-minimality, runtime guards and lint, the CLI exit codes, the report,
 incident import, record/replay tape fidelity, the broker model, differential replay,
-restartability, segmented tapes, and golden-tape hashes. 371 tests, 2 skipped (the gated
-live-service integration tests below).
+restartability, segmented tapes, and golden-tape hashes. 370+ tests in total; the
+live-service integration tests and the zstd-backed compression test skip unless their
+optional extras/services are configured (see below). Expect the full suite to take
+several minutes — the 1000-seed acceptance sweeps dominate.
 
 CI runs these checks on Ubuntu, macOS, and Windows with Python 3.11 and 3.12, with
 `PYTHONHASHSEED=0`.
@@ -868,6 +880,10 @@ replay, restartability enforcement, and segmented tapes with a published format 
 | R6 | Segmented tapes: dedup, compression, `tape gc`, TAPE_SPEC.md, golden tapes |
 
 Full history in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
 
 <p align="center">
   <sub>Same seed, same plan, same hash. If it diverged, you'd know.</sub>

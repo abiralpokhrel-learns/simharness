@@ -98,5 +98,5 @@
     <text x="866" y="466" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#67e8f9">7 faults to 1 fault, still failing</text>
   </g>
 
-  <text x="48" y="552" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.5" fill="#64748b">Python 3.11+ · zero runtime dependencies · 371 tests · no Kafka, Postgres or cluster needed to replay</text>
+  <text x="48" y="552" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.5" fill="#64748b">Python 3.11+ · zero runtime dependencies · 370+ tests · no Kafka, Postgres or cluster needed to replay</text>
 </svg>
