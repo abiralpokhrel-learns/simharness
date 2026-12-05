@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "Deterministic simulation harness for data pipelines: record a bad day, replay it exactly, prove the fix"
 readme = "README.md"
 requires-python = ">=3.11"
-authors = [{ name = "simharness contributors" }]
+authors = [{ name = "Abiral Pokhrel" }]
+license = { text = "MIT" }
 keywords = [
   "determinism",
   "simulation",
