@@ -23,6 +23,7 @@ from consumer_sink.model import (
     SourceRow,
     make_source_rows,
 )
+from simharness.checkpoints import atomic_write_bytes, checkpoint_file, read_checkpoint
 from simharness.ports import Delivery, EndOfStream
 from simharness.record import record_program
 from simharness.tape import Tape
@@ -59,6 +60,7 @@ class LiveConsumerIO:
         self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._sink_dir = Path(sink_dir)
         self._sink_dir.mkdir(parents=True, exist_ok=True)
+        self._checkpoint_dir = self._sink_dir / "checkpoints"
         self._start_ns = time.perf_counter_ns()
         self._jitter_ns = jitter_ns
         self._rng = random.Random(seed)
@@ -127,6 +129,12 @@ class LiveConsumerIO:
         with target.open("ab") as handle:
             handle.flush()
             os.fsync(handle.fileno())
+
+    async def checkpoint(self, key: str, value: bytes) -> None:
+        atomic_write_bytes(checkpoint_file(self._checkpoint_dir, key), value)
+
+    async def restore(self, key: str) -> bytes | None:
+        return read_checkpoint(checkpoint_file(self._checkpoint_dir, key))
 
     def commits(self) -> list[dict[str, int]]:
         return [dict(entry) for entry in self._commits]
