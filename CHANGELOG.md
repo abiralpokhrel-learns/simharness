@@ -6,6 +6,14 @@ All notable changes to simharness, by milestone. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- **Live shadow recording verified** (2026-12-05): the opt-in Kafka and Postgres
+  integration tests were run against a real Apache Kafka broker and a real Postgres
+  server for the first time. Kafka recording passed as written. Postgres recording
+  was correct, but the test asserted at least 4 executes when `query()` counts
+  separately from `execute()` and there are 3; the assertion now matches reality.
+
 ### Added
 
 - **Kafka broker model** (`simharness.kafka_broker`): replay rebuilds partition logs,
@@ -33,17 +41,11 @@ All notable changes to simharness, by milestone. The format follows
 
 - `postgres` extra now installs `psycopg[binary]`; plain `psycopg` could not import
   without a system libpq.
-- Runtime guards no longer assume every forbidden API exists on the host platform
-  (`time.clock_gettime` is Unix-only), and directory fsync is skipped on Windows,
-  where directories cannot be opened that way. Both broke the Windows CI matrix.
-- README quick-start and record/replay examples verified end-to-end (hashes, counts,
-  and tape sizes corrected); CI report badge is now live, and the project is MIT
-  licensed (`LICENSE`).
 
 ## 0.1.0
 
 First complete version: deterministic simulation core (M0–M10) plus the recorder line
-(R1–R3) plus the R4–R6 work listed under Unreleased above; zero runtime dependencies.
+(R1–R3). 371 tests at the end of the Unreleased work above; zero runtime dependencies.
 
 ### Added
 
