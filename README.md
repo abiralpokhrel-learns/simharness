@@ -1,16 +1,38 @@
-# simharness
+<p align="center">
+  <img src="assets/hero.jpg" alt="simharness — a glowing tape loop: record a bad day, replay it exactly" width="100%">
+</p>
+
+<h1 align="center">simharness</h1>
+
+<p align="center">
+  <strong>Record a bad day in production. Replay it exactly. Prove the fix.</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/python-3.11%2B-22d3ee?style=flat-square&labelColor=0b1220" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/tests-371%20passing-22d3ee?style=flat-square&labelColor=0b1220" alt="371 tests passing">
+  <img src="https://img.shields.io/badge/runtime%20deps-none-f59e0b?style=flat-square&labelColor=0b1220" alt="Zero runtime dependencies">
+  <img src="https://img.shields.io/badge/version-0.1.0-f59e0b?style=flat-square&labelColor=0b1220" alt="Version 0.1.0">
+</p>
 
 **Deterministic simulation harness for data pipelines.** Reproduce a pipeline failure from
 a seed, shrink it to the faults that matter, and prove the replay is exact — without Kafka,
 Postgres, or a real cluster.
 
 simharness runs pipeline logic on a simulated runtime: a virtual clock, a simulated
-network and disk, and nodes that can crash and restart. Faults are injected from a saved
-plan, and data invariants are checked over the final state. A failing run yields a seed and
-a fault plan; the shrinker reduces that plan; replay reruns `(seed, plan, input)` and
-compares trace hashes, so divergence can never pass silently.
+network and disk, a Kafka broker model, and nodes that can crash and restart. Faults are
+injected from a saved plan, and data invariants are checked over the final state. A failing
+run yields a seed and a fault plan; the shrinker reduces that plan; replay reruns
+`(seed, plan, input)` and compares trace hashes, so divergence can never pass silently.
 
-Python 3.11+. Runtime dependencies: none.
+Real runs become **tapes**: shadow recorders observe a live Kafka consumer or Postgres
+connection — polls, commits, rebalances, statements, errors — and write a hash-chained
+interaction tape. Replay runs the same program code against that tape, under faults, on
+the deterministic runtime. The bad day becomes a test that can never flake.
+
+<p align="center">
+  <img src="assets/architecture.svg" alt="Record, replay, verify: shadow recorders write a hash-chained tape, the deterministic runtime replays it under injected faults, invariants and the trace hash verify the result" width="100%">
+</p>
 
 ## Contents
 
@@ -35,6 +57,7 @@ Python 3.11+. Runtime dependencies: none.
 - [Development](#development)
 - [Scope and limitations](#scope-and-limitations)
 - [Status](#status)
+- [Changelog](CHANGELOG.md)
 
 ## Why simharness
 
@@ -54,8 +77,19 @@ simharness makes them repeatable:
   makes the failure disappear.
 - **Replay is provable.** A trace hash commits to the whole event history; a mismatch is an
   error, not a warning.
-- **Real runs become tapes.** A production-side recorder captures every delivery a ported
-  pipeline receives; replay runs the same program code against that tape with faults.
+- **Real runs become tapes.** Shadow recorders capture a live Kafka consumer or Postgres
+  connection into a hash-chained interaction tape; replay runs the same program code
+  against that tape with faults.
+- **The broker is modelled, not mocked.** Replay honours partitions, group assignment,
+  rebalance revoke/lost, and committed offsets — a non-owner is never served a partition,
+  and uncommitted work is redelivered.
+- **Nondeterminism is hunted, not hoped away.** Every tape carries an explicit
+  nondeterminism inventory, and the differential runner replays with perturbed clocks:
+  if the outcome moves, the tape was incomplete.
+
+<p align="center">
+  <img src="assets/determinism.svg" alt="Same seed, same plan, same trace hash across 100 fresh subprocesses" width="100%">
+</p>
 
 ## Core concepts
 
@@ -70,6 +104,8 @@ simharness makes them repeatable:
 | **Invariant** | A named check over the final state, returning zero or more `Violation`s with evidence. |
 | **Shrink** | ddmin plus argument minimization, producing a 1-minimal failing plan. |
 | **Replay** | Rerun the same triple and compare the trace hash (or events) with the expected run. |
+| **Tape** | A hash-chained recording of a real run: v1 deliveries or v2 interactions (Kafka/Postgres), with config and a nondeterminism inventory in the header. |
+| **Differential replay** | Two programs on the same tape, or one program under perturbed clocks; any outcome difference names the first differing key. |
 
 ## How a run works
 
@@ -110,10 +146,12 @@ For development (adds pytest, hypothesis, ruff, and mypy):
 python -m pip install -e ".[dev]"
 ```
 
-Kafka shadow recording needs the optional client:
+Optional extras, only needed for the matching feature:
 
 ```console
-python -m pip install -e ".[kafka]"
+python -m pip install -e ".[kafka]"     # Kafka shadow recording (confluent-kafka)
+python -m pip install -e ".[postgres]"  # Postgres shadow recording (psycopg 3)
+python -m pip install -e ".[zstd]"      # zstd compression for segmented tapes
 ```
 
 Installing the project also ships the `consumer_sink` example package, so the built-in
@@ -173,10 +211,10 @@ simharness run consumer_sink --seeds 0:200 --out out-correct
 ## Record and replay
 
 The simulator can also replay a **real** pipeline run. The pipeline is ported to the
-`ConsumerIO` interface: receive batches, commit cursors, and use sink files. In production
-the ports are backed by real clients and `RecordingIO` captures every delivery into a
-hash-chained tape; in the simulator the same program runs against the tape and a simulated
-disk.
+`ConsumerIO` interface: receive batches, commit cursors, checkpoint state, and use sink
+files. In production the ports are backed by real clients and `RecordingIO` captures every
+delivery into a hash-chained tape; in the simulator the same program runs against the tape
+and a simulated disk.
 
 ```console
 # Record a real-time run of the bundled reference consumer.
@@ -191,6 +229,12 @@ simharness shrink taped_consumer --tape tape.jsonl --bug no_fsync_sink \
     --seed <seed> --out plan.min.json
 simharness replay taped_consumer --tape tape.jsonl --bug no_fsync_sink \
     --seed <seed> --plan plan.min.json --expect-hash <hash from shrink>
+
+# Prove the tape is complete: perturb every clock, the outcome must not move.
+simharness differential --tape tape.jsonl --perturb-ms 5
+
+# Prove the program survives a kill: restart mid-tape, final state must converge.
+simharness restart-check --tape tape.jsonl --kill-at 40
 ```
 
 Faults apply at the port boundary: drops become at-least-once retries, duplicates deliver
@@ -199,10 +243,16 @@ redelivers uncommitted batches. The recorded deliveries, disk contents, commits,
 and standard invariants all replay. Reports and shrink output include `--tape`, so commands
 remain reproducible.
 
+Restartability is enforced, not assumed: program state must live behind `ConsumerIO`
+(checkpoints, commits, sink files), and `simharness lint` flags module-level mutable state
+and direct time/random/socket/file access in program code, with file and line.
+
 The tape format, port contract, fault mapping, guarantees and limits are documented in
-[RECORDER.md](RECORDER.md). The bundled `LiveConsumerIO` is a local demonstration adapter;
-the Kafka shadow recorder ([KAFKA.md](KAFKA.md)) is the first real adapter, and Postgres is
-the next integration point.
+[RECORDER.md](RECORDER.md), and the on-disk format precisely enough for a second-language
+writer in [TAPE_SPEC.md](TAPE_SPEC.md), with golden tapes under `tests/golden_tapes/`.
+The bundled `LiveConsumerIO` is a local demonstration adapter; the Kafka shadow recorder
+([KAFKA.md](KAFKA.md)) is the first real adapter, and the Postgres shadow recorder
+([POSTGRES.md](POSTGRES.md)) is the second.
 
 ### Kafka shadow recording
 
@@ -220,8 +270,55 @@ simharness tape-verify kafka-tape.jsonl
 
 `tape-verify` checks the interaction sequence for monotonic offsets, valid rebalance
 records, a terminating close event and a complete inventory, and prints a deterministic
-digest. See [KAFKA.md](KAFKA.md) for the recorded operations, wrapper API, verification and
-the remaining replay limits.
+digest. Replay runs the tape through a **broker model**: partition logs in offset order,
+group assignment from assign/revoke/lost, delivery only to the partition owner, committed
+offsets with Kafka's next-offset convention, broker kill/restart, and consumer restart
+from committed offsets. See [KAFKA.md](KAFKA.md) for the recorded operations, wrapper API,
+verification and the remaining replay limits (ISR is not modelled yet).
+
+### Postgres shadow recording
+
+The second real adapter records a live `psycopg` 3 connection without virtualising it:
+connect, statements, encoded parameters, row counts, result digests, commits, rollbacks,
+SQLSTATE errors and close go into a v2 interaction tape. The DSN and client options are
+stored with credentials redacted, and result rows are never stored in the clear — only a
+digest over their canonical form.
+
+```console
+python -m pip install -e ".[postgres]"
+python - <<'PY'
+import psycopg
+from simharness.postgres import ShadowPostgresClient, postgres_tape_writer
+
+dsn = "postgresql://app:secret@localhost:5432/orders"
+writer = postgres_tape_writer("postgres-tape.jsonl", program="orders-loader", dsn=dsn)
+shadow = ShadowPostgresClient(psycopg.connect(dsn), writer, dsn=dsn)
+try:
+    shadow.execute("INSERT INTO orders (id) VALUES (%s)", (1,))
+    shadow.query("SELECT id FROM orders ORDER BY id")
+    shadow.commit()
+finally:
+    shadow.close()
+    writer.close()
+PY
+simharness tape-verify postgres-tape.jsonl
+```
+
+`tape-verify` detects Postgres tapes, checks known operations and ordering, requires the
+five-entry nondeterminism inventory, and prints a deterministic digest. See
+[POSTGRES.md](POSTGRES.md) for the recorded operations, wrapper API and replay limits.
+
+### Tape storage
+
+Small tapes stay a single JSONL file. Large tapes segment into a directory: a manifest
+plus numbered segments (10,000 events or ~64 MB each), the hash chain continuing across
+segments, payloads deduplicated by content hash, and per-segment compression (zstd when
+installed, zlib otherwise, recorded in the manifest). `Tape.load` accepts both layouts
+with identical validation, so replay code never cares which one it got.
+
+Retention is explicit: `simharness tape gc` deletes segments no saved incident needs,
+refuses to run if any incident reference is unresolvable, and prints what it deleted and
+kept. `--dry-run` shows the plan first.
 
 ## CLI reference
 
@@ -236,6 +333,9 @@ simharness record --out tape.jsonl [--rows N] [--batch-size N] [--jitter-ms N] [
 simharness kafka-record --brokers HOST:PORT --topic NAME [--group NAME] [--out FILE]
                    [--max-polls N] [--timeout-ms N] [--commit-every N] [--from-beginning]
 simharness tape-verify FILE
+simharness differential --tape FILE --perturb-ms N [--seed N]
+simharness restart-check --tape FILE --kill-at N [--seed N]
+simharness tape gc DIR [INCIDENT ...] [--keep INCIDENT] [--dry-run]
 simharness report --in DIR --out report.html
 simharness import <incident.jsonl> [--scenario NAME] [--bug NAME] [--seed N] [--out DIR]
 simharness lint PATH...
@@ -333,10 +433,47 @@ existing pipeline, wrap its consumer with `ShadowKafkaConsumer`. See [KAFKA.md](
 
 ### `tape-verify`
 
-Validate a Kafka interaction tape and print a summary and deterministic digest:
+Validate a Kafka or Postgres interaction tape and print a summary and deterministic digest:
 
 ```console
 simharness tape-verify kafka-tape.jsonl
+simharness tape-verify postgres-tape.jsonl
+```
+
+### `differential`
+
+Replay the recorded program against itself with every delivery time shifted (and seeded
+jitter applied). The outcome must be identical; divergence means the tape missed a source
+of nondeterminism, and the report names it against the tape's inventory.
+
+```console
+simharness differential --tape tape.jsonl --perturb-ms 5
+# equal
+```
+
+The library form, `DifferentialRunner`, also runs two different programs on the same tape
+and reports the first projected-state key where they differ, with both trace hashes — a
+model pipeline checked against the real one, event for event.
+
+### `restart-check`
+
+Kill the taped program after delivery `N`, restart it from its last commit and checkpoints,
+and compare the final state with the uninterrupted run:
+
+```console
+simharness restart-check --tape tape.jsonl --kill-at 40
+# restartable at delivery 40 (seed 0)
+```
+
+### `tape gc`
+
+Delete segments of a segmented tape that no saved incident needs. Incident references are
+positional or repeated `--keep` flags; if any reference cannot be resolved, nothing is
+deleted.
+
+```console
+simharness tape gc tapes/orders --keep incidents/2026-12-01.json --dry-run
+simharness tape gc tapes/orders --keep incidents/2026-12-01.json
 ```
 
 ### `report`
@@ -367,7 +504,9 @@ See [Incident files](#incident-files).
 ### `lint`
 
 Flag nondeterministic calls that runtime guards cannot intercept, such as a name imported
-before the guards were installed:
+before the guards were installed, plus restartability violations in program code:
+module-level mutable state and direct time/random/socket/file access outside the
+`ConsumerIO` ports.
 
 ```console
 simharness lint my_pipeline.py
@@ -376,9 +515,9 @@ simharness lint src/simharness examples/consumer_sink
 
 Lint parses files with `ast` and reports `time.time`, `random.random`, `os.urandom`,
 `uuid.uuid4`, `socket.socket`, `threading.Thread`, `subprocess.Popen`, write-mode `open`,
-`datetime.now`, and their `from x import y` forms. Exit `1` on findings, `2` on bad paths.
-(The test suite deliberately contains such calls to exercise the guards, so linting
-`tests/` reports findings by design.)
+`datetime.now`, and their `from x import y` forms, each with file and line. Exit `1` on
+findings, `2` on bad paths. (The test suite deliberately contains such calls to exercise
+the guards, so linting `tests/` reports findings by design.)
 
 ## Exit codes
 
@@ -545,6 +684,9 @@ variable set, so set it yourself when calling the library directly.
 | `verify.drift(source_rows, replica_rows, key)` | Compare two row sets by primary key. |
 | `simharness.faults.generate_plan(seed, catalog, duration_ns)` | Build a deterministic plan. |
 | `simharness.report.generate_report(input_dir, output)` | Render the HTML report. |
+| `simharness.differential.DifferentialRunner` | Two programs, one tape; first differing key plus both trace hashes. |
+| `simharness.restart.assert_restartable(...)` | Kill/restart convergence check for a taped program. |
+| `simharness.kafka_broker.KafkaBrokerModel` | Broker semantics rebuilt from a Kafka tape. |
 
 A custom scenario implements four members:
 
@@ -580,30 +722,38 @@ the runtime guards.
 
 ```text
 src/simharness/
-  loop.py      # SimLoop, Task, Future, Event, Queue, virtual clock
-  net.py       # SimNet: latency, partitions, drops, delays, duplicates
-  disk.py      # SimDisk: durable + pending writes, crash policies, faults
-  world.py     # World, Node, kill/restart, app events
-  faults.py    # Fault, catalog, plan generation, injector
-  trace.py     # Event, hash chain, JSONL traces, replay, DivergenceError
-  guards.py    # sim_guards(), NondeterminismError, AST lint
-  verify.py    # Invariant, Violation, seven built-ins, drift
-  shrink.py    # ddmin, argument minimization, 1-minimality
-  runner.py    # Scenario protocol, run(), run_many(), RunResult
-  scenarios.py # built-in name / tape / module:Class resolution
-  incident.py  # JSONL incident validation and canonical writing
-  tape.py      # versioned, hash-chained recording tapes (v1 deliveries, v2 events)
-  ports.py     # ConsumerIO / PipelineProgram port contracts
-  record.py    # RecordingIO and record_program recorder SDK
-  kafka.py     # Kafka shadow recorder and confluent-kafka adapter
-  taped.py     # TapeIO, TapeScenario, tape fault adaptation
-  report.py    # self-contained HTML report
-  cli.py       # argparse entry point
+  loop.py          # SimLoop, Task, Future, Event, Queue, virtual clock
+  net.py           # SimNet: latency, partitions, drops, delays, duplicates
+  disk.py          # SimDisk: durable + pending writes, crash policies, faults
+  world.py         # World, Node, kill/restart, app events
+  faults.py        # Fault, catalog, plan generation, injector
+  trace.py         # Event, hash chain, JSONL traces, replay, DivergenceError
+  guards.py        # sim_guards(), NondeterminismError, AST lint + restartability rules
+  verify.py        # Invariant, Violation, seven built-ins, drift
+  shrink.py        # ddmin, argument minimization, 1-minimality
+  runner.py        # Scenario protocol, run(), run_many(), RunResult
+  scenarios.py     # built-in name / tape / module:Class resolution
+  incident.py      # JSONL incident validation and canonical writing
+  tape.py          # versioned, hash-chained recording tapes (v1 deliveries, v2 events)
+  segments.py      # segmented tapes: manifest, dedup, compression, gc
+  ports.py         # ConsumerIO / PipelineProgram port contracts
+  checkpoints.py   # durable checkpoint store behind ConsumerIO
+  record.py        # RecordingIO and record_program recorder SDK
+  kafka.py         # Kafka shadow recorder and confluent-kafka adapter
+  kafka_broker.py  # broker model rebuilt from a tape: partitions, groups, commits
+  postgres.py      # Postgres shadow recorder and psycopg adapter
+  taped.py         # TapeIO, TapeScenario, tape fault adaptation
+  differential.py  # differential runner + perturbed-clock completeness check
+  restart.py       # restartability assertion and kill/restart convergence
+  report.py        # self-contained HTML report
+  cli.py           # argparse entry point
+assets/            # README hero and diagrams
 examples/consumer_sink/   # reference pipeline and variants
 examples/taped_consumer/  # ported consumer, live adapter, projector
 examples/incident.jsonl   # sample incident input
 tests/                    # invariants, determinism, acceptance, record/replay, CLI, report
 tests/golden/             # committed seed -> trace hash files
+tests/golden_tapes/       # committed tapes with expected hashes (format contract)
 ```
 
 ## Determinism rules
@@ -633,6 +783,8 @@ guards were installed.
 | `unknown scenario` or import error | The scenario spec must be `consumer_sink` or `module:Class` on the Python path. |
 | Incident rejected | The message names the line; check types, missing/extra fields, duplicates, and negative timestamps. |
 | Report over 1 MB | Too many distinct failures. Report a smaller seed range or fewer variants. |
+| `differential` reports divergence | The tape missed a nondeterminism source. Check the named key against the tape's inventory; the program is reading something the recorder did not capture. |
+| `tape gc` refuses to delete | An incident reference could not be resolved. Fix the path or drop the `--keep`; gc never guesses. |
 
 ## Development
 
@@ -644,9 +796,11 @@ python -m mypy --strict src tests examples
 ```
 
 The suite covers the 1000-seed acceptance run for every variant, ten reruns of every
-failure, golden trace hashes for ten seeds, subprocess determinism, shrink 1-minimality,
-runtime guards and lint, the CLI exit codes, the report, incident import, and record/replay
-tape fidelity.
+failure, golden trace hashes for ten seeds, subprocess determinism (100 fresh processes,
+one hash), shrink 1-minimality, runtime guards and lint, the CLI exit codes, the report,
+incident import, record/replay tape fidelity, the broker model, differential replay,
+restartability, segmented tapes, and golden-tape hashes. 371 tests, 2 skipped (the gated
+live-service integration tests below).
 
 CI runs these checks on Ubuntu, macOS, and Windows with Python 3.11 and 3.12, with
 `PYTHONHASHSEED=0`.
@@ -658,30 +812,40 @@ python -m pip install -e ".[kafka]"
 SIMHARNESS_KAFKA_BROKERS=localhost:9092 python -m pytest tests/test_kafka_integration.py
 ```
 
+The Postgres adapter has the same opt-in pattern:
+
+```console
+python -m pip install -e ".[postgres]"
+SIMHARNESS_POSTGRES_DSN=postgresql://localhost/postgres \
+    python -m pytest tests/test_postgres_integration.py
+```
+
 ## Scope and limitations
 
-simharness is deliberately small:
+simharness is deliberately small, and honest about its edges:
 
 - It simulates only code written against its `World`/`SimLoop` APIs, and replays only
   programs ported to `ConsumerIO`. It does not intercept syscalls or run unmodified
   third-party clients.
-- A tape records deliveries and timing, not the full external world. Sink behavior is a
-  simulated disk and broker behavior is modeled as at-least-once, not copied from Kafka.
-- The Kafka adapter is **shadow-only**: it observes and records a real consumer but does not
-  replay broker semantics yet.
-- No Postgres adapter ships; Kafka shadow recording is the first real adapter.
+- A tape records deliveries and interactions, not the full external world. Sink behaviour
+  is a simulated disk; broker behaviour is modelled from the tape (partitions, assignment,
+  commits), not copied from a live Kafka — ISR and leader election are not modelled yet.
+- The Kafka and Postgres adapters are **shadow-only** on the record side: they observe and
+  record a real client without virtualising it. Replay is where the semantics live.
 - There are no cloud, auth, billing, GUI, or ML features.
 - Time is virtual; a run never waits in real time.
 - One run is single-threaded. `--jobs` uses separate OS processes for parallel seeds.
 - The fault catalog is fixed at ten kinds; partitions are between two node groups.
 - Reports are single files capped at 1 MB.
-- Tape payloads are base64 JSONL; production-volume segmenting and retention are not built.
+- Small tape payloads are base64 JSONL; large tapes segment, deduplicate and compress,
+  and `simharness tape gc` enforces retention (see [TAPE_SPEC.md](TAPE_SPEC.md)).
 
 ## Status
 
-v0.1.0, complete through milestone **M10**, plus recorder milestones **R1** and **R2**:
+v0.1.0, complete through milestone **M10**, plus recorder milestones **R1**–**R6**:
 port-based recording, hash-chained tapes, taped replay with fault injection, shrink and
-report compatibility, and Kafka shadow recording with an interaction-tape verifier.
+report compatibility, Kafka and Postgres shadow recording, the broker model, differential
+replay, restartability enforcement, and segmented tapes with a published format spec.
 
 | Milestone | Scope |
 | --- | --- |
@@ -698,3 +862,13 @@ report compatibility, and Kafka shadow recording with an interaction-tape verifi
 | M10 | Packaging and clean-venv install |
 | R1 | Recorder: ports, hash-chained tapes, live recording, tape replay with faults |
 | R2 | Kafka shadow recorder: v2 interaction tapes, poll/commit/rebalance/ack capture, tape verifier |
+| R3 | Postgres shadow recorder: v2 interaction tapes, statement/commit/error capture, result digests, tape verifier |
+| R4 | Kafka broker model (partitions, groups, commits, kill/restart) + differential runner with perturbed clocks |
+| R5 | Restartability enforcement: checkpoint API, extended lint, `restart-check` |
+| R6 | Segmented tapes: dedup, compression, `tape gc`, TAPE_SPEC.md, golden tapes |
+
+Full history in [CHANGELOG.md](CHANGELOG.md).
+
+<p align="center">
+  <sub>Same seed, same plan, same hash. If it diverged, you'd know.</sub>
+</p>
