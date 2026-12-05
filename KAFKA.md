@@ -4,10 +4,11 @@ This is the first real adapter and the first step of the recorder roadmap:
 
 1. **Kafka shadow recorder** (this document) — observe a real consumer and prove the
    captured interaction tape is complete.
-2. Postgres shadow recorder.
-3. Full virtualised replay: broker model, differential runner, perturbed clocks.
+2. Postgres shadow recorder — done (`POSTGRES.md`).
+3. Full virtualised replay: broker model, differential runner, perturbed clocks
+   (done, see below and `RECORDER.md`).
 4. Restartability enforcement and checkpoint API.
-5. Segmentation/dedup/compression, then cross-language tape writers.
+5. Segmentation/dedup/compression (done, `TAPE_SPEC.md`), then cross-language tape writers.
 
 Shadow mode does **not** virtualise Kafka and does **not** replay the pipeline yet. It runs a
 real `confluent_kafka` consumer and records every interaction so the tape can be audited,
@@ -140,14 +141,40 @@ export SIMHARNESS_KAFKA_BROKERS=localhost:9092
 python -m pytest tests/test_kafka_integration.py
 ```
 
+## Broker model
+
+`src/simharness/kafka_broker.py` turns a v2 tape's own events into a deterministic
+broker for replay. `TapeIO` uses it whenever the tape carries poll or rebalance
+events; v1 delivery tapes replay exactly as before.
+
+What is modelled:
+
+- Partition logs in offset order, built from the tape's `poll` records (deduped by
+  topic/partition/offset).
+- Consumer-group assignment from the tape's `assign` / `revoke` / `lost` events.
+  A revoked partition pauses delivery until a later `assign`; `lost` additionally
+  drops the consumer from the group and bumps the generation.
+- Delivery only to the consumer that owns a partition, in offset order within it.
+- Committed offsets per partition, using Kafka's next-offset convention, and never
+  advancing past a record this replay has not delivered yet (the recorded commit is
+  clamped to the last delivered offset). A consumer restart resumes each assigned
+  partition at its last committed offset; uncommitted records are redelivered.
+- Broker liveness: `kill_node` on the broker pauses all delivery, `restart_node`
+  resumes it.
+
+Tapes without rebalance events fall back to an implicit single-consumer assignment
+for every recorded partition, which keeps the older generic at-least-once behaviour.
+ISR is not modelled yet: replication is not part of the tape, so a partition's
+records are taken as the broker's log.
+
 ## Limits
 
-- Shadow mode only observes. There is no broker model yet, so partitions, rebalances, ISR
-  and consumer-group semantics are captured as data but not replayed.
-- No differential runner yet: the real pipeline and a model are not executed side by side.
-- The wall-clock perturbation check currently operates at the tape-digest level: recording
-  the same interaction script under deliberately different clocks yields the same content
-  digest. Full differential replay of the real pipeline and a model is the next step.
+- The differential runner (`simharness differential`, `RECORDER.md`) replays a
+  recorded program against itself under perturbed clocks. A model program can be
+  passed to `DifferentialRunner` directly; the CLI does not invent one.
+- Perturbed-clock checks replay the pipeline at the final-state and semantic
+  trace-hash level, not at the tape-digest level. If an outcome changes, the
+  result names the tape's nondeterminism inventory as the suspect.
 - `kafka-record` is a demonstration supervisor, not a general pipeline runner.
-- No Postgres adapter yet.
-- The tape is unsegmented base64 JSONL; volume work is deliberately deferred.
+- The tape segments, deduplicates and compresses above the recorder thresholds;
+  see [TAPE_SPEC.md](TAPE_SPEC.md).
