@@ -1,0 +1,5 @@
+{"format":"simharness-tape-v1","hash":"d7594921dbd82b1e8871c19f409a41102d55edcba157d6e8a13fa4e3dd13749a","meta":{"rows":3},"program":"golden.delivery:Program","projector":"golden.delivery:Projector","stream":"batches","type":"header","version":1}
+{"hash":"7de53d8e4fb7a22dcd4824b56d2fabe5a23707a0c894acb22442e40314731a0b","payload":"eyJyb3dzIjpbeyJpZCI6MX1dfQ==","seq":0,"stream":"batches","t_ns":0,"type":"delivery"}
+{"hash":"599fb8eec414a0eda95c4206b712bb27fb6c84f835647bbfe86967ecb3732476","payload":"eyJyb3dzIjpbeyJpZCI6Mn1dfQ==","seq":1,"stream":"batches","t_ns":1000000,"type":"delivery"}
+{"hash":"88bf13c2da280eebb42b783d204f017353fcb3400f29b25ed53eb1d356c0f279","payload":"eyJyb3dzIjpbeyJpZCI6M31dfQ==","seq":2,"stream":"batches","t_ns":2000000,"type":"delivery"}
+{"duration_ns":2000000,"hash":"88bf13c2da280eebb42b783d204f017353fcb3400f29b25ed53eb1d356c0f279","records":3,"type":"end"}
