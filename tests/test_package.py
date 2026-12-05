@@ -20,6 +20,7 @@ MODULES = (
     "simharness.loop",
     "simharness.net",
     "simharness.ports",
+    "simharness.postgres",
     "simharness.record",
     "simharness.report",
     "simharness.runner",

@@ -189,3 +189,102 @@ def test_lint_cli_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str])
 
     assert main(["lint", str(tmp_path / "missing.py")]) == 2
     assert "path does not exist" in capsys.readouterr().err
+
+
+def test_module_level_mutable_state_mutated_by_the_program_is_flagged(
+    tmp_path: Path,
+) -> None:
+    path = write_fixture(
+        tmp_path,
+        """
+        cache = {}
+        rows = []
+        counter = 0
+
+        def remember(key, value):
+            cache[key] = value
+            rows.append(value)
+
+        def read(key):
+            return cache.get(key)
+        """,
+    )
+    findings = lint_paths([path])
+
+    assert finding_names(findings) == ["module_state.cache", "module_state.rows"]
+    assert [finding.line for finding in findings] == [2, 3]
+
+
+def test_global_writes_are_flagged(tmp_path: Path) -> None:
+    path = write_fixture(
+        tmp_path,
+        """
+        counter = 0
+
+        def bump():
+            global counter
+            counter += 1
+        """,
+    )
+    findings = lint_paths([path])
+
+    assert finding_names(findings) == ["global.counter"]
+    assert findings[0].line == 6
+    assert "checkpoint()/restore()" in findings[0].message
+
+
+def test_read_only_module_state_is_not_flagged(tmp_path: Path) -> None:
+    path = write_fixture(
+        tmp_path,
+        """
+        cache = {}
+        immutable = (1, 2, 3)
+
+        def read(key):
+            return cache.get(key)
+        """,
+    )
+    assert lint_paths([path]) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        """
+        from pathlib import Path
+        Path("/tmp/a").read_text()
+        """,
+        """
+        import pathlib
+        pathlib.Path("/tmp/a").write_text("x")
+        """,
+        """
+        from pathlib import Path
+        path = Path("/tmp/a")
+        path.read_bytes()
+        """,
+        """
+        from pathlib import Path
+        path = Path("/tmp/a")
+        path.open("w")
+        """,
+    ],
+)
+def test_pathlib_file_io_is_flagged(tmp_path: Path, source: str) -> None:
+    path = write_fixture(tmp_path, source)
+    findings = lint_paths([path])
+
+    assert len(findings) == 1
+    assert findings[0].name.startswith("pathlib.Path.")
+    assert "direct file I/O" in findings[0].message
+
+
+def test_harness_adapters_and_tests_are_not_linted() -> None:
+    repository = Path(__file__).resolve().parents[1]
+    targets = [
+        repository / "src" / "simharness" / "tape.py",
+        repository / "examples" / "taped_consumer" / "live.py",
+        repository / "tests" / "test_guards.py",
+    ]
+    for target in targets:
+        assert lint_paths([target]) == []

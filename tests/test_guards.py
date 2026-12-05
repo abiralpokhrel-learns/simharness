@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from simharness.guards import NondeterminismError, sim_guards
+from simharness.guards import NondeterminismError, lint_paths, sim_guards
 
 
 def _call_time() -> float:
@@ -123,3 +123,16 @@ def test_seeded_random_instances_and_datetime_values_are_allowed() -> None:
         second = random.Random(123).random()
         assert first == second
         assert datetime.datetime(2020, 1, 1).year == 2020
+
+
+def test_lint_flags_a_global_write(tmp_path: Path) -> None:
+    path = tmp_path / "fixture.py"
+    path.write_text(
+        "counter = 0\n\ndef bump():\n    global counter\n    counter += 1\n",
+        encoding="utf-8",
+    )
+
+    findings = lint_paths([path])
+
+    assert [finding.name for finding in findings] == ["global.counter"]
+    assert findings[0].line == 5
