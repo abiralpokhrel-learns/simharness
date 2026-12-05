@@ -70,3 +70,7 @@ select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "RUF"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["simharness", "consumer_sink"]
+
+[[tool.mypy.overrides]]
+module = ["psycopg", "psycopg.*", "confluent_kafka", "confluent_kafka.*", "zstandard"]
+ignore_missing_imports = true
