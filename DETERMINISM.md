@@ -33,8 +33,11 @@ Rule violations surface as `NondeterminismError` from the runtime guards, or as
 
 ## Recorder boundary
 
-Recording adapters (`simharness.record`, live `ConsumerIO` implementations) run outside
-`sim_guards` and may use real time, files and clients; that is how a real run is observed.
+Recording adapters (`simharness.record`, the Kafka and Postgres shadow recorders, live
+`ConsumerIO` implementations) run outside `sim_guards` and may use real time, files and
+clients; that is how a real run is observed. What they write is still deterministic: a
+hash-chained tape with secrets redacted and an explicit nondeterminism inventory, so
+replay can prove the tape was complete (perturbed clocks must not change the outcome).
 Any pipeline program executed **inside** a run, including a taped replay, must still obey
 rules 1-13. It may only use its `ConsumerIO` ports, which the simulator backs with virtual
 time, a tape and `SimDisk`.

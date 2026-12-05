@@ -5,16 +5,26 @@ build-backend = "hatchling.build"
 [project]
 name = "simharness"
 version = "0.1.0"
-description = "Deterministic simulation harness for data-pipeline logic"
+description = "Deterministic simulation harness for data pipelines: record a bad day, replay it exactly, prove the fix"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "simharness contributors" }]
-keywords = ["determinism", "simulation", "fault-injection", "testing"]
+keywords = [
+  "determinism",
+  "simulation",
+  "fault-injection",
+  "testing",
+  "data-pipelines",
+  "kafka",
+  "postgres",
+  "replay",
+]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Testing",
   "Typing :: Typed",
 ]
 dependencies = []
@@ -27,6 +37,8 @@ dev = [
   "mypy>=1.11",
 ]
 kafka = ["confluent-kafka>=2.3"]
+postgres = ["psycopg[binary]>=3.1"]
+zstd = ["zstandard>=0.22"]
 
 [project.scripts]
 simharness = "simharness.cli:main"

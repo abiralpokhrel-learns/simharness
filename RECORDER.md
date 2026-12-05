@@ -53,6 +53,42 @@ A tape is canonical JSONL with a SHA-256 hash chain:
 - An aborted recording never gets an end record, so it can never be mistaken for
   a complete tape.
 
+## Tape storage
+
+A small recording is still one JSONL file. When a recording grows past 10,000
+records or 64 MB of payload, the writer converts it to a **segmented tape
+directory**:
+
+```text
+tape.jsonl/
+  manifest.json
+  segment-00000.jsonl.zlib
+  segment-00001.jsonl.zst
+  blobs/<sha256>
+```
+
+The manifest records the format version, program, stream, the segment list with
+each segment's record count and final hash, the compression choice and the
+overall tape hash. Each segment carries a contiguous slice of the same logical
+hash chain. `Tape.load` accepts both the old single-file layout and the new
+directory, and validates them identically: same hash chain, sequence numbers,
+monotonic timestamps and end marker. The byte-level format is
+[TAPE_SPEC.md](TAPE_SPEC.md).
+
+- **Thresholds.** `TapeWriter` segments above 10,000 records or 64 MB of payload
+  by default; a small tape stays a single file. `segment=True` forces the
+  segmented form and `segment=False` keeps one file regardless of size.
+- **Dedup.** Identical payload bytes are stored once under their SHA-256 in
+  `blobs/`; records carry a `{"$blob":"..."}` reference. `Tape.load` restores the
+  full payload, so callers never see the reference.
+- **Compression.** zstd when the optional `zstandard` package is installed,
+  otherwise zlib, with a per-segment fallback to no compression. The manifest
+  records the codec. Install it with `pip install "simharness[zstd]"`.
+- **Retention.** `simharness tape gc TAPE --keep INCIDENT` deletes segments that
+  no saved incident references. It resolves every incident first and refuses to
+  delete anything if a reference is missing, names another tape, or points at a
+  segment that is already gone. `--dry-run` prints the plan without deleting.
+
 ## Interaction tapes and Kafka shadow
 
 Delivery tapes (v1) feed the ported-consumer replay. Real clients need richer records, so
@@ -145,22 +181,118 @@ the default 60 s run, so faults land during the recorded traffic.
 - The standard invariants, shrinker, replay verification, CLI and HTML report
   work unchanged on taped scenarios.
 
+## Restartability
+
+Restartability is enforced, not assumed. Two tools catch a program whose durable
+state lives outside `ConsumerIO`:
+
+```console
+simharness lint my_pipeline.py
+simharness restart-check --tape tape.jsonl --kill-at 3
+```
+
+`simharness lint` fails program code that writes `global` state, mutates
+module-level containers, calls real time or randomness, opens sockets, or uses
+direct file I/O (`open` in a write mode, `pathlib` reads and writes). The rule is
+scoped to program code: the harness, adapters and tests are not lint targets.
+Reading a sink through the port remains allowed; writing it outside the port is
+not.
+
+Not every piece of durable state is a sink file or a broker offset. For that
+state the port has a checkpoint pair:
+
+```python
+async def checkpoint(self, key: str, value: bytes) -> None: ...
+async def restore(self, key: str) -> bytes | None: ...
+```
+
+`TapeIO` stores checkpoints on the simulated disk, fsyncs each write, and keeps
+them across a consumer restart. `RecordingIO` stores them in a
+`<tape>.checkpoints/` directory next to the tape, one atomically written file per
+key; `LiveConsumerIO` writes them under its sink directory. A checkpoint write is
+a deterministic effect and appears in the trace like a sink write, so replay
+reproduces it.
+
+The test helper runs the program once uninterrupted and once with a kill at
+delivery `kill_at`, then compares the projected final state:
+
+```python
+from simharness.restart import assert_restartable
+
+assert_restartable(TapedConsumer("correct"), tape, kill_at=3, seed=0)
+```
+
+A failure names the first differing projected key. Programs that keep essential
+state in Python memory fail this check by design; move that state to a sink file
+or a checkpoint.
+
+## Differential replay
+
+`DifferentialRunner` executes a program and a model program through
+`TapeScenario` on the same tape, with the same explicit fault plan (empty by
+default) and seed. It compares the two projected final states key by key and
+both trace hashes. A difference is a modelling bug, not a pass:
+
+```python
+from simharness.differential import DifferentialRunner
+
+runner = DifferentialRunner(tape, real_program, model_program, projector=projector)
+result = runner.compare()
+if not result.equal:
+    print(result.first_differing_key, result.message)
+```
+
+The same runner can perturb the clock. `shifted(delta_ns)` moves every delivery
+time by a fixed delta; `jittered(bound_ns)` applies deterministic per-delivery
+jitter within a bound, drawn from the runner's seed. A clock-independent program
+must produce the same projected final state and trace hash in every case:
+
+```python
+shifted = runner.shifted(5_000_000)    # +5 ms on every delivery
+jittered = runner.jittered(1_000_000)  # deterministic jitter, same seed
+```
+
+Perturbation compares a *clock-independent* trace hash: virtual timestamps and
+scheduler bookkeeping are excluded because a clock change may move them.
+Deliveries, disk operations, application actions, faults and the stop reason are
+still committed. The raw trace hashes remain available on the result as
+`baseline_raw_trace_hash` / `candidate_raw_trace_hash`. If the outcome changes,
+the result reports the first differing projected key and names the tape's
+nondeterminism inventory (`result.suspect`) as the suspect.
+
+The CLI compares the recorded program against itself under a shift, so no model program is needed:
+
+```console
+simharness differential --tape tape.jsonl --perturb-ms 5
+```
+
+It prints `equal` and exits 0, or prints the first divergence and exits 1.
+
 ### Limits
 
-- The tape records **deliveries**, not the full external world. The production
-  sink's behavior is not replayed; the sink is a simulated disk. Broker behavior
-  is modeled as at-least-once, not copied from Kafka.
+- The tape records **deliveries and interactions**, not the full external world.
+  The production sink's behavior is not replayed; the sink is a simulated disk.
+  Broker behavior is modelled from the tape (partitions, group assignment,
+  committed offsets — see [KAFKA.md](KAFKA.md)), not copied from a live Kafka;
+  ISR and leader election are not modelled yet.
 - Programs must be refactored to the `ConsumerIO` ports and must be restartable.
-  Programs that keep essential state only in memory will fail under kill faults,
-  correctly.
+  This is enforced: `simharness lint` rejects durable state outside the ports and
+  `simharness restart-check` fails a program whose projected state changes after
+  a kill/restart. Programs that keep essential state only in memory fail by
+  design.
 - The program and projector must be importable by module path at replay time.
-- Kafka has a **shadow** adapter ([KAFKA.md](KAFKA.md)): it records real client
-  interactions but does not replay broker semantics yet. No Postgres adapter ships. The
-  bundled `LiveConsumerIO` is a local demonstration.
-- Payloads are base64 JSONL. A full production day at volume needs segmenting,
-  compression and retention policy; that work is not done.
-- The recorder SDK is Python. The tape format is language-neutral JSONL, but
-  adapters for Rust/Go pipelines would need a small cross-language writer.
+- Kafka and Postgres have **shadow** adapters ([KAFKA.md](KAFKA.md),
+  [POSTGRES.md](POSTGRES.md)): they record real client interactions without
+  virtualising the client. Replay is where the semantics live — the Kafka broker
+  model rebuilds partitions, assignment and commits from the tape; there is no
+  Postgres model yet, so transactions and locks are not replayed. The bundled
+  `LiveConsumerIO` is a local demonstration.
+- Small tapes are base64 JSONL; large tapes segment, deduplicate and compress
+  payloads automatically. Retention is manual via `tape gc`; there is no
+  automatic age/size policy yet.
+- The recorder SDK is Python. The tape format is language-neutral
+  ([TAPE_SPEC.md](TAPE_SPEC.md)), but adapters for Rust/Go pipelines still need a
+  cross-language writer. Do not write one until a pilot stack needs it.
 
 ## Demo
 
