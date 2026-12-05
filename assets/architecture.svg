@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-label="simharness architecture: record, replay, verify">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a101d"/>
+      <stop offset="0.55" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#0d0f18"/>
+    </linearGradient>
+    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f59e0b"/>
+      <stop offset="1" stop-color="#fbbf24"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1e3a5f" stroke-width="0.6" opacity="0.35"/>
+    </pattern>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="5" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#7dd3fc"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#fbbf24"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="580" rx="18" fill="url(#bg)"/>
+  <rect width="1200" height="580" rx="18" fill="url(#grid)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="578.5" rx="18" fill="none" stroke="#1e3a5f" stroke-width="1.5"/>
+
+  <text x="48" y="58" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#f1f5f9">Record. Replay. Verify.</text>
+  <text x="48" y="86" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" fill="#94a3b8">A bad day in production becomes a tape. The tape becomes a test that can never flake.</text>
+
+  <!-- Stage 1: RECORD -->
+  <g font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
+    <rect x="48" y="120" width="330" height="392" rx="14" fill="#0f172a" stroke="#164e63" stroke-width="1.5"/>
+    <text x="72" y="158" font-size="13" font-weight="700" letter-spacing="3" fill="#22d3ee">1 · RECORD</text>
+    <rect x="72" y="178" width="282" height="64" rx="10" fill="#111c30" stroke="#1e3a5f"/>
+    <text x="90" y="204" font-size="16" font-weight="600" fill="#e2e8f0">Production pipeline</text>
+    <text x="90" y="226" font-size="13" fill="#94a3b8">runs untouched, observe-only</text>
+    <line x1="213" y1="242" x2="213" y2="266" stroke="#7dd3fc" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="72" y="272" width="282" height="84" rx="10" fill="#111c30" stroke="#1e3a5f"/>
+    <text x="90" y="298" font-size="16" font-weight="600" fill="#e2e8f0">Shadow recorders</text>
+    <text x="90" y="320" font-size="13" fill="#94a3b8">Kafka polls · commits · rebalances</text>
+    <text x="90" y="340" font-size="13" fill="#94a3b8">Postgres statements · digests · errors</text>
+    <line x1="213" y1="356" x2="213" y2="380" stroke="#7dd3fc" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="72" y="386" width="282" height="102" rx="10" fill="#0c2430" stroke="#22d3ee" stroke-width="1.5" filter="url(#glow)"/>
+    <text x="90" y="414" font-size="16" font-weight="700" fill="#a5f3fc">Interaction tape</text>
+    <text x="90" y="436" font-size="13" fill="#cbd5e1">hash-chained · segmented · deduped</text>
+    <text x="90" y="456" font-size="13" fill="#cbd5e1">compressed · nondeterminism inventory</text>
+    <text x="90" y="476" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#67e8f9">h&#8322; = sha256(h&#8321; + event)</text>
+  </g>
+
+  <line x1="384" y1="316" x2="428" y2="316" stroke="#7dd3fc" stroke-width="2.5" marker-end="url(#arrow)"/>
+
+  <!-- Stage 2: REPLAY -->
+  <g font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
+    <rect x="436" y="120" width="330" height="392" rx="14" fill="#0f172a" stroke="#164e63" stroke-width="1.5"/>
+    <text x="460" y="158" font-size="13" font-weight="700" letter-spacing="3" fill="#22d3ee">2 · REPLAY</text>
+    <rect x="460" y="178" width="282" height="118" rx="10" fill="#111c30" stroke="#1e3a5f"/>
+    <text x="478" y="204" font-size="16" font-weight="600" fill="#e2e8f0">Deterministic runtime</text>
+    <text x="478" y="226" font-size="13" fill="#94a3b8">virtual clock · seeded scheduler</text>
+    <text x="478" y="246" font-size="13" fill="#94a3b8">simulated network + disk</text>
+    <text x="478" y="266" font-size="13" fill="#94a3b8">Kafka broker model: partitions,</text>
+    <text x="478" y="284" font-size="13" fill="#94a3b8">rebalances, committed offsets</text>
+    <rect x="460" y="312" width="282" height="118" rx="10" fill="#1c1508" stroke="#f59e0b" stroke-width="1.5" filter="url(#glow)"/>
+    <text x="478" y="338" font-size="16" font-weight="700" fill="#fde68a">Fault injector</text>
+    <text x="478" y="360" font-size="13" fill="#e7e5e4">kill · restart · partition · drop</text>
+    <text x="478" y="380" font-size="13" fill="#e7e5e4">delay · duplicate · stall · corrupt</text>
+    <text x="478" y="400" font-size="13" fill="#e7e5e4">clock skew · failed writes</text>
+    <text x="478" y="420" font-size="12.5" fill="#fbbf24">faults are data: a JSON plan, seeded</text>
+    <text x="460" y="462" font-size="13" fill="#94a3b8">Same (seed, plan, tape) in.</text>
+    <text x="460" y="482" font-size="13" fill="#94a3b8">Same run out. Every time.</text>
+  </g>
+
+  <line x1="772" y1="316" x2="816" y2="316" stroke="#fbbf24" stroke-width="2.5" marker-end="url(#arrowAmber)"/>
+
+  <!-- Stage 3: VERIFY -->
+  <g font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
+    <rect x="824" y="120" width="330" height="392" rx="14" fill="#0f172a" stroke="#164e63" stroke-width="1.5"/>
+    <text x="848" y="158" font-size="13" font-weight="700" letter-spacing="3" fill="#fbbf24">3 · VERIFY</text>
+    <rect x="848" y="178" width="282" height="84" rx="10" fill="#111c30" stroke="#1e3a5f"/>
+    <text x="866" y="204" font-size="16" font-weight="600" fill="#e2e8f0">7 built-in invariants</text>
+    <text x="866" y="226" font-size="13" fill="#94a3b8">no loss · no duplicates · per-key order</text>
+    <text x="866" y="246" font-size="13" fill="#94a3b8">checksum · offsets · schema · drift</text>
+    <rect x="848" y="276" width="282" height="84" rx="10" fill="#111c30" stroke="#1e3a5f"/>
+    <text x="866" y="302" font-size="16" font-weight="600" fill="#e2e8f0">Differential runner</text>
+    <text x="866" y="324" font-size="13" fill="#94a3b8">two programs, one tape; perturbed</text>
+    <text x="866" y="344" font-size="13" fill="#94a3b8">clocks must not change the outcome</text>
+    <rect x="848" y="374" width="282" height="114" rx="10" fill="#0c2430" stroke="#22d3ee" stroke-width="1.5" filter="url(#glow)"/>
+    <text x="866" y="400" font-size="16" font-weight="700" fill="#a5f3fc">Trace hash + shrinker</text>
+    <text x="866" y="422" font-size="13" fill="#cbd5e1">divergence is an error, never a warning</text>
+    <text x="866" y="442" font-size="13" fill="#cbd5e1">failures shrink to the faults that matter</text>
+    <text x="866" y="466" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#67e8f9">7 faults to 1 fault, still failing</text>
+  </g>
+
+  <text x="48" y="552" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.5" fill="#64748b">Python 3.11+ · zero runtime dependencies · 371 tests · no Kafka, Postgres or cluster needed to replay</text>
+</svg>

@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="440" viewBox="0 0 1200 440" role="img" aria-label="Determinism proof: same seed, same plan, same trace hash across 100 subprocesses">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a101d"/>
+      <stop offset="0.55" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#0d0f18"/>
+    </linearGradient>
+    <pattern id="grid2" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1e3a5f" stroke-width="0.6" opacity="0.35"/>
+    </pattern>
+    <filter id="glow2" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="4" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <marker id="arrow2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#7dd3fc"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="440" rx="18" fill="url(#bg2)"/>
+  <rect width="1200" height="440" rx="18" fill="url(#grid2)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="438.5" rx="18" fill="none" stroke="#1e3a5f" stroke-width="1.5"/>
+
+  <text x="48" y="58" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#f1f5f9">Same seed. Same plan. Same hash.</text>
+  <text x="48" y="86" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" fill="#94a3b8">A run is a pure function of (seed, fault plan, input). The trace hash commits to the whole event history.</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <!-- input chip -->
+    <rect x="48" y="150" width="300" height="150" rx="12" fill="#111c30" stroke="#1e3a5f" stroke-width="1.5"/>
+    <text x="72" y="186" font-size="13" fill="#64748b">INPUT</text>
+    <text x="72" y="216" font-size="16" fill="#e2e8f0">seed = 42</text>
+    <text x="72" y="244" font-size="16" fill="#e2e8f0">plan = kill @ 2.2s, restart</text>
+    <text x="72" y="272" font-size="16" fill="#e2e8f0">tape = bad-day.jsonl</text>
+
+    <line x1="356" y1="225" x2="420" y2="225" stroke="#7dd3fc" stroke-width="2.5" marker-end="url(#arrow2)"/>
+
+    <!-- three runs -->
+    <g font-size="15">
+      <rect x="432" y="122" width="330" height="56" rx="10" fill="#0f172a" stroke="#164e63"/>
+      <text x="456" y="157" fill="#94a3b8">run 1</text>
+      <text x="540" y="157" fill="#a5f3fc">trace_hash = 9f2c&#8230;a41b</text>
+
+      <rect x="432" y="196" width="330" height="56" rx="10" fill="#0f172a" stroke="#164e63"/>
+      <text x="456" y="231" fill="#94a3b8">run 2</text>
+      <text x="540" y="231" fill="#a5f3fc">trace_hash = 9f2c&#8230;a41b</text>
+
+      <rect x="432" y="270" width="330" height="56" rx="10" fill="#0c2430" stroke="#22d3ee" stroke-width="1.5" filter="url(#glow2)"/>
+      <text x="456" y="305" fill="#94a3b8">run 100</text>
+      <text x="540" y="305" fill="#a5f3fc">trace_hash = 9f2c&#8230;a41b</text>
+    </g>
+
+    <line x1="770" y1="225" x2="834" y2="225" stroke="#7dd3fc" stroke-width="2.5" marker-end="url(#arrow2)"/>
+
+    <!-- verdict -->
+    <rect x="846" y="150" width="306" height="150" rx="12" fill="#0c2430" stroke="#22d3ee" stroke-width="1.5" filter="url(#glow2)"/>
+    <text x="870" y="190" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#a5f3fc">100 fresh subprocesses</text>
+    <text x="870" y="222" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" fill="#cbd5e1">1 distinct hash</text>
+    <text x="870" y="252" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" fill="#cbd5e1">0 flakes, by construction</text>
+    <text x="870" y="282" font-size="12.5" fill="#67e8f9">divergence = exit 3, always</text>
+  </g>
+
+  <text x="48" y="392" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.5" fill="#64748b">Proven in the suite: 1000-seed acceptance sweeps per variant · golden trace hashes · PYTHONHASHSEED enforced · virtual 24h in under 2s</text>
+</svg>
