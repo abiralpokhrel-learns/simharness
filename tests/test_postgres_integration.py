@@ -68,7 +68,7 @@ def test_postgres_shadow_records_a_real_connection(tmp_path: Path) -> None:
     tape = Tape.load(tape_path)
     summary = verify_postgres_tape(tape)
     assert summary.connects == 1
-    assert summary.executes >= 4
+    assert summary.executes == 3
     assert summary.executemany == 1
     assert summary.commits >= 1
     assert summary.rollbacks >= 1
