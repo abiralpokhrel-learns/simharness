@@ -1,4 +1,7 @@
-"""Deterministic simulation harness for data-pipeline logic."""
+"""Deterministic simulation harness for data pipelines.
+
+Record a bad day, replay it exactly, prove the fix.
+"""
 
 from __future__ import annotations
 

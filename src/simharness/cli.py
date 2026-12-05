@@ -43,11 +43,36 @@ def _seed_int(text: str) -> int:
     return value
 
 
+def _add_gc_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("tape", help="segmented tape directory")
+    parser.add_argument(
+        "incidents",
+        nargs="*",
+        metavar="INCIDENT",
+        help="incident reference that must remain replayable",
+    )
+    parser.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        metavar="INCIDENT",
+        help="incident reference that must remain replayable (repeatable)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the plan without deleting anything",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level argument parser."""
     parser = argparse.ArgumentParser(
         prog="simharness",
-        description="Deterministic simulation harness for data-pipeline logic.",
+        description=(
+            "Deterministic simulation harness for data pipelines: "
+            "record a bad day, replay it exactly, prove the fix."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
@@ -122,14 +147,54 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     verify_parser = subparsers.add_parser(
-        "tape-verify", help="validate a Kafka shadow tape and print its summary"
+        "tape-verify", help="validate a shadow interaction tape and print its summary"
     )
     verify_parser.add_argument("tape", help="interaction tape path")
+
+    tape_parser = subparsers.add_parser("tape", help="tape maintenance commands")
+    tape_subparsers = tape_parser.add_subparsers(dest="tape_command", metavar="COMMAND")
+    gc_parser = tape_subparsers.add_parser(
+        "gc", help="delete segments that no saved incident needs"
+    )
+    _add_gc_arguments(gc_parser)
+    tape_gc_parser = subparsers.add_parser(
+        "tape-gc", help="delete segments that no saved incident needs"
+    )
+    _add_gc_arguments(tape_gc_parser)
+
+    differential_parser = subparsers.add_parser(
+        "differential",
+        help="replay a tape with a perturbed clock and report divergence",
+    )
+    differential_parser.add_argument(
+        "--tape", required=True, help="recorded delivery tape path"
+    )
+    differential_parser.add_argument(
+        "--perturb-ms",
+        type=int,
+        required=True,
+        help="shift every delivery time by this many milliseconds",
+    )
+    differential_parser.add_argument(
+        "--seed", type=_seed_int, default=0, help="seed for deterministic jitter"
+    )
 
     lint_parser = subparsers.add_parser(
         "lint", help="flag nondeterministic calls that runtime guards cannot intercept"
     )
     lint_parser.add_argument("paths", nargs="+", metavar="PATH")
+
+    restart_parser = subparsers.add_parser(
+        "restart-check",
+        help="kill and restart a taped program, then compare final state",
+    )
+    restart_parser.add_argument("--tape", required=True, help="recorded delivery tape path")
+    restart_parser.add_argument(
+        "--kill-at", type=_seed_int, required=True, help="delivery index to kill after"
+    )
+    restart_parser.add_argument(
+        "--seed", type=_seed_int, default=0, help="replay seed (default: 0)"
+    )
     return parser
 
 
@@ -389,9 +454,30 @@ def _cmd_kafka_record(args: argparse.Namespace) -> int:
 
 
 def _cmd_tape_verify(args: argparse.Namespace) -> int:
-    from simharness.kafka import verify_kafka_tape_path
+    from simharness.kafka import verify_shadow_tape
+    from simharness.postgres import (
+        is_postgres_tape,
+        verify_postgres_tape,
+    )
+    from simharness.tape import Tape
 
-    summary = verify_kafka_tape_path(args.tape)
+    tape = Tape.load(args.tape)
+    if is_postgres_tape(tape):
+        postgres_summary = verify_postgres_tape(tape)
+        sys.stdout.write(
+            f"tape: {postgres_summary.events} event(s), "
+            f"{postgres_summary.executes} execute(s), "
+            f"{postgres_summary.executemany} executemany(s), "
+            f"{postgres_summary.commits} commit(s), "
+            f"{postgres_summary.rollbacks} rollback(s), "
+            f"{postgres_summary.errors} error(s), "
+            f"{postgres_summary.result_digests} result digest(s)\n"
+        )
+        sys.stdout.write("adapter: postgres\n")
+        sys.stdout.write(f"digest: {postgres_summary.digest}\n")
+        return 0
+
+    summary = verify_shadow_tape(tape)
     sys.stdout.write(
         f"tape: {summary.events} event(s), {summary.polls} poll(s), "
         f"{summary.records} record(s), {summary.commits} commit(s), "
@@ -400,6 +486,47 @@ def _cmd_tape_verify(args: argparse.Namespace) -> int:
     sys.stdout.write(f"partitions: {', '.join(summary.partitions) or '-'}\n")
     sys.stdout.write(f"digest: {summary.digest}\n")
     return 0
+
+
+def _cmd_tape_gc(args: argparse.Namespace) -> int:
+    from simharness.segments import gc_tape
+
+    incidents = [*args.keep, *args.incidents]
+    result = gc_tape(args.tape, incidents, dry_run=args.dry_run)
+    for line in result.report():
+        sys.stdout.write(line + "\n")
+    return 0
+
+
+def _cmd_differential(args: argparse.Namespace) -> int:
+    from simharness.differential import DifferentialRunner, resolve_tape_program
+    from simharness.tape import Tape
+
+    tape = Tape.load(args.tape)
+    program, projector = resolve_tape_program(tape)
+    runner = DifferentialRunner(
+        tape,
+        program,
+        program,
+        projector=projector,
+        seed=args.seed,
+    )
+    result = runner.shifted(args.perturb_ms * 1_000_000)
+    if result.equal:
+        sys.stdout.write("equal\n")
+        return 0
+    if result.first_differing_key is None:
+        sys.stdout.write(
+            "diverged: trace hash changed "
+            f"({result.baseline_trace_hash} != {result.candidate_trace_hash})\n"
+        )
+    else:
+        sys.stdout.write(
+            f"diverged: first differing key {result.first_differing_key!r}\n"
+        )
+    if result.suspect:
+        sys.stdout.write(f"suspect: {result.suspect_reason}\n")
+    return 1
 
 
 def _cmd_import(args: argparse.Namespace, command: str) -> int:
@@ -458,6 +585,24 @@ def _run_lint(paths: Sequence[str]) -> int:
     return 1 if findings else 0
 
 
+def _cmd_restart_check(args: argparse.Namespace) -> int:
+    from simharness.differential import resolve_tape_program
+    from simharness.restart import assert_restartable
+    from simharness.tape import Tape
+
+    tape = Tape.load(args.tape)
+    program, _projector = resolve_tape_program(tape)
+    try:
+        assert_restartable(program, tape, kill_at=args.kill_at, seed=args.seed)
+    except AssertionError as exc:
+        sys.stderr.write(f"simharness: not restartable: {exc}\n")
+        return 1
+    sys.stdout.write(
+        f"restart-check: restartable at delivery {args.kill_at} (seed {args.seed})\n"
+    )
+    return 0
+
+
 def _reexec_with_hash_seed(argv: Sequence[str]) -> int | None:
     if os.environ.get("PYTHONHASHSEED") == "0":
         return None
@@ -496,10 +641,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_kafka_record(args)
         if args.command == "tape-verify":
             return _cmd_tape_verify(args)
+        if args.command == "tape":
+            if args.tape_command is None:
+                parser.print_help()
+                return 2
+            if args.tape_command == "gc":
+                return _cmd_tape_gc(args)
+            return 2
+        if args.command == "tape-gc":
+            return _cmd_tape_gc(args)
+        if args.command == "differential":
+            return _cmd_differential(args)
         if args.command == "import":
             return _cmd_import(args, command)
         if args.command == "lint":
             return _run_lint(list(args.paths))
+        if args.command == "restart-check":
+            return _cmd_restart_check(args)
     except NondeterminismError as exc:
         sys.stderr.write(f"simharness: nondeterminism: {exc}\n")
         return 4
