@@ -293,6 +293,10 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 
 def _fsync_directory(directory: Path) -> None:
+    if os.name == "nt":
+        # Windows cannot open a directory to fsync it; the file fsyncs above
+        # are the durability guarantee there.
+        return
     descriptor = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(descriptor)

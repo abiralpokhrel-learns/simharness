@@ -234,6 +234,11 @@ def sim_guards() -> Iterator[None]:
         return original_open(file, mode, *args, **kwargs)
 
     def patch(module: ModuleType, attribute: str, replacement: object) -> None:
+        # Some forbidden names only exist on some platforms (e.g.
+        # ``time.clock_gettime`` is Unix-only). The static lint still flags
+        # them everywhere; there is simply nothing to patch at runtime.
+        if not hasattr(module, attribute):
+            return
         patches.append((module, attribute, getattr(module, attribute)))
         setattr(module, attribute, replacement)
 

@@ -68,6 +68,10 @@ def read_checkpoint(path: str | Path) -> bytes | None:
 
 
 def _fsync_directory(directory: Path) -> None:
+    if os.name == "nt":
+        # Windows cannot open a directory to fsync it; the file fsync in
+        # ``atomic_write_bytes`` is the durability guarantee there.
+        return
     descriptor = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(descriptor)
