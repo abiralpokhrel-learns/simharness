@@ -37,6 +37,7 @@ dev = [
   "hypothesis>=6",
   "ruff>=0.6",
   "mypy>=1.11",
+  "pgserver>=0.1",
 ]
 kafka = ["confluent-kafka>=2.3"]
 postgres = ["psycopg[binary]>=3.1"]

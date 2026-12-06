@@ -15,3 +15,5 @@ htmlcov/
 coverage.xml
 report.html
 out/
+.live/
+pgdata/

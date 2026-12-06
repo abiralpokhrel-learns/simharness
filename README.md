@@ -832,6 +832,23 @@ SIMHARNESS_POSTGRES_DSN=postgresql://localhost/postgres \
     python -m pytest tests/test_postgres_integration.py
 ```
 
+On Windows, one command manages both live systems — Kafka in WSL2 (advertised on
+the WSL IP, so no localhost-forwarding assumptions) and Postgres via `pgserver`
+(included in the `dev` extra):
+
+```console
+python scripts/live.py up       # start both (idempotent; reuses healthy ones)
+python scripts/live.py status   # what's running + env vars to copy
+python scripts/live.py test     # run both live integration tests
+python scripts/live.py suite    # full suite with both systems attached
+python scripts/live.py down     # stop both, cleanly
+```
+
+Prerequisites: a WSL2 Ubuntu distro (`SIMHARNESS_WSL_DISTRO`, default
+`Ubuntu-24.04`) with a JDK and Kafka unpacked at `~/kafka_2.13-3.9.1`
+(`SIMHARNESS_KAFKA_HOME` to override). State and logs live in gitignored
+`.live/`; Postgres data in gitignored `pgdata/`.
+
 ## Scope and limitations
 
 simharness is deliberately small, and honest about its edges:
