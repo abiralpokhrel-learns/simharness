@@ -8,9 +8,11 @@ Usage (from the repo root, with the project venv activated)::
     python scripts/live.py suite     # run the full suite with both systems live
     python scripts/live.py down      # stop both, cleanly
 
-Kafka runs in the WSL2 Ubuntu distro (``SIMHARNESS_WSL_DISTRO``, default
-``Ubuntu-24.04``) from ``$HOME/kafka_2.13-3.9.1``, advertised on the WSL IP so
-the Windows client can reach it — localhost forwarding is never assumed.
+On Windows, Kafka runs in the WSL2 Ubuntu distro (``SIMHARNESS_WSL_DISTRO``,
+default ``Ubuntu-24.04``), advertised on the WSL IP so the Windows client can
+reach it — localhost forwarding is never assumed. On Linux it runs locally on
+127.0.0.1. Either way the broker tarball is auto-downloaded on first use when
+``$HOME/kafka_2.13-3.9.1`` is absent (a JDK is the only prerequisite).
 Postgres runs via ``pgserver`` (in the ``dev`` extra) with data in ``pgdata/``,
 held by a small background holder process so the server survives this script.
 
@@ -141,21 +143,33 @@ def kafka_reusable(ip: str) -> bool:
     )
 
 
+def kafka_ip() -> str:
+    """Advertised broker address it: the WSL IP on Windows, localhost elsewhere."""
+    return wsl_ip() if IS_WINDOWS else "127.0.0.1"
+
+
 def start_kafka(ip: str) -> None:
-    script = win_to_wsl(ROOT / "scripts" / "kafka-in-wsl.sh")
-    kafka_home = os.environ.get("SIMHARNESS_KAFKA_HOME", "")
-    log(f"kafka: starting broker in WSL distro {DISTRO} (advertised {ip}:9092) ...")
     STATE.mkdir(exist_ok=True)
     log_path = STATE / "kafka.out"
-    env = {**os.environ, "KAFKA_HOME": kafka_home} if kafka_home else None
+    if IS_WINDOWS:
+        script = win_to_wsl(ROOT / "scripts" / "kafka-in-wsl.sh")
+        log(f"kafka: starting broker in WSL distro {DISTRO} (advertised {ip}:9092) ...")
+        cmd = ["wsl", "-d", DISTRO, "bash", script, ip]
+        popen_kwargs: dict[str, object] = {"creationflags": DETACHED}
+    else:
+        script = str(ROOT / "scripts" / "kafka-in-wsl.sh")
+        log(f"kafka: starting local broker (advertised {ip}:9092) ...")
+        kafka_home = os.environ.get("SIMHARNESS_KAFKA_HOME", "")
+        env = {**os.environ, "KAFKA_HOME": kafka_home} if kafka_home else None
+        cmd = ["bash", script, ip]
+        popen_kwargs = {"env": env, "start_new_session": True}
     with log_path.open("ab") as handle:
         proc = subprocess.Popen(
-            ["wsl", "-d", DISTRO, "bash", script, ip],
+            cmd,
             stdout=handle,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
-            env=env,
-            creationflags=DETACHED,
+            **popen_kwargs,
         )
     write_json(STATE / "kafka.json", {"pid": proc.pid, "ip": ip})
     deadline = time.monotonic() + 180
@@ -168,6 +182,7 @@ def start_kafka(ip: str) -> None:
             log("kafka: up")
             return
         time.sleep(2)
+    kill_pid(proc.pid)
     raise SystemExit(f"kafka: no 'Kafka Server started' after 180s:\n{tail_text(log_path)}")
 
 
@@ -176,12 +191,26 @@ def stop_kafka() -> None:
     pid = info.get("pid")
     if isinstance(pid, int):
         kill_pid(pid)
-    # Belt and braces: kill any broker left inside WSL regardless of holder.
-    subprocess.run(
-        ["wsl", "-d", DISTRO, "pkill", "-TERM", "-f", "kafka.Kafka"],
-        capture_output=True,
-        timeout=60,
-    )
+    # Belt and braces: kill any broker left behind regardless of holder.
+    if IS_WINDOWS:
+        subprocess.run(
+            ["wsl", "-d", DISTRO, "pkill", "-TERM", "-f", "kafka.Kafka"],
+            capture_output=True,
+            timeout=60,
+        )
+    else:
+        with contextlib.suppress(OSError), contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run(
+                ["pkill", "-TERM", "-f", "kafka.Kafka"], capture_output=True, timeout=60
+            )
+    host = info.get("ip")
+    if not isinstance(host, str):
+        with contextlib.suppress(Exception):
+            host = kafka_ip()
+    if isinstance(host, str):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and tcp_ok(host, 9092):
+            time.sleep(0.5)
     (STATE / "kafka.json").unlink(missing_ok=True)
     log("kafka: stopped")
 
@@ -202,12 +231,16 @@ def pg_uri_path() -> Path:
 
 def pg_ok(uri: str) -> bool:
     parsed = urlparse(uri)
-    if not parsed.hostname or not parsed.port or not tcp_ok(parsed.hostname, parsed.port):
+    if parsed.hostname and parsed.port and not tcp_ok(parsed.hostname, parsed.port):
         return False
     try:
         import psycopg  # optional: a bare TCP connect already proves listening
     except ImportError:
-        return True
+        # No psycopg: fall back to the Unix socket file pgserver uses on POSIX.
+        from urllib.parse import parse_qs
+
+        hosts = parse_qs(parsed.query).get("host", [])
+        return bool(hosts) and any(Path(hosts[0]).glob(".s.PGSQL.*"))
     try:
         with psycopg.connect(uri, connect_timeout=3) as conn:
             conn.execute("SELECT 1").fetchone()
@@ -280,6 +313,7 @@ def start_pg() -> str:
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             creationflags=DETACHED,
+            start_new_session=not IS_WINDOWS,
         )
     write_json(STATE / "pg.json", {"pid": proc.pid})
     deadline = time.monotonic() + 120
@@ -295,6 +329,7 @@ def start_pg() -> str:
                 log("postgres: up")
                 return uri
         time.sleep(1)
+    kill_pid(proc.pid)
     raise SystemExit(f"postgres: not accepting connections after 120s:\n{tail_text(log_path)}")
 
 
@@ -318,7 +353,7 @@ def stop_pg() -> None:
 
 def ensure_up() -> tuple[str, str]:
     STATE.mkdir(exist_ok=True)
-    ip = wsl_ip()
+    ip = kafka_ip()
     ensure_kafka(ip)
     uri = start_pg()
     return ip, uri
@@ -326,8 +361,12 @@ def ensure_up() -> tuple[str, str]:
 
 def print_env(ip: str, uri: str) -> None:
     print("\nFor your own shell/session, set:")
-    print(f'  $env:SIMHARNESS_KAFKA_BROKERS = "{ip}:9092"        # PowerShell')
-    print(f'  $env:SIMHARNESS_POSTGRES_DSN = "{uri}"')
+    if IS_WINDOWS:
+        print(f'  $env:SIMHARNESS_KAFKA_BROKERS = "{ip}:9092"        # PowerShell')
+        print(f'  $env:SIMHARNESS_POSTGRES_DSN = "{uri}"')
+    else:
+        print(f'  export SIMHARNESS_KAFKA_BROKERS="{ip}:9092"')
+        print(f'  export SIMHARNESS_POSTGRES_DSN="{uri}"')
 
 
 def cmd_up() -> int:
@@ -348,9 +387,10 @@ def cmd_down() -> int:
 
 def cmd_status() -> int:
     try:
-        ip = wsl_ip()
+        ip = kafka_ip()
         kafka_state = "up" if tcp_ok(ip, 9092) else "down"
-        print(f"kafka:    {kafka_state}  (brokers {ip}:9092, distro {DISTRO})")
+        where = DISTRO if IS_WINDOWS else "local"
+        print(f"kafka:    {kafka_state}  (brokers {ip}:9092, {where})")
     except SystemExit as exc:
         print(f"kafka:    unknown ({exc})")
         ip = ""
@@ -384,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_text in [
-        ("up", "start Kafka (WSL) and Postgres (pgserver)"),
+        ("up", "start Kafka and Postgres (pgserver)"),
         ("down", "stop both, cleanly"),
         ("status", "show what is running and the env vars to copy"),
         ("test", "start both if needed, run the two live integration tests"),

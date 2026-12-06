@@ -844,10 +844,20 @@ python scripts/live.py suite    # full suite with both systems attached
 python scripts/live.py down     # stop both, cleanly
 ```
 
-Prerequisites: a WSL2 Ubuntu distro (`SIMHARNESS_WSL_DISTRO`, default
+On native Linux it's three lines (Kafka auto-downloads on first run; only a JDK
+is needed — `sudo apt-get install -y default-jdk-headless` on Debian/Ubuntu if
+`java` is missing):
+
+```bash
+git clone https://github.com/abiralpokhrel-learns/simharness.git && cd simharness
+python3 -m venv .venv && . .venv/bin/activate && pip install -e ".[dev,postgres,kafka,zstd]"
+python scripts/live.py test   # then `python scripts/live.py down` when done
+```
+
+Windows prerequisites: a WSL2 Ubuntu distro (`SIMHARNESS_WSL_DISTRO`, default
 `Ubuntu-24.04`) with a JDK and Kafka unpacked at `~/kafka_2.13-3.9.1`
-(`SIMHARNESS_KAFKA_HOME` to override). State and logs live in gitignored
-`.live/`; Postgres data in gitignored `pgdata/`.
+(`SIMHARNESS_KAFKA_HOME` to override — or let the first `up` download it).
+State and logs live in gitignored `.live/`; Postgres data in gitignored `pgdata/`.
 
 ## Scope and limitations
 
